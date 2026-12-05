@@ -1,0 +1,465 @@
+import assert from 'node:assert/strict'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { makeSandbox } from '../helpers.ts'
+
+const DIST_ENTRY = fileURLToPath(new URL('../../dist/index.js', import.meta.url))
+const PKG_VERSION: string = JSON.parse(
+  readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+).version
+
+const SERVER_ENV_KEYS = ['VAULT_PATH', 'SNAPSHOT_DIR', 'HOST', 'PORT', 'AUTH_TOKEN'] as const
+
+function buildChildEnv(overrides: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  for (const k of SERVER_ENV_KEYS) delete env[k]
+  return { ...env, ...overrides }
+}
+
+interface RunningProcess {
+  child: ChildProcess
+  baseUrl: string
+  stop: () => Promise<number | null>
+}
+
+function startDistServer(env: Record<string, string>): Promise<RunningProcess> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [DIST_ENTRY], {
+      env: buildChildEnv(env),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    let closed = false
+    let closedCode: number | null = null
+
+    child.once('close', (code) => {
+      closed = true
+      closedCode = code
+    })
+
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      child.kill('SIGKILL')
+      reject(new Error(`dist/index.js 启动超时\nstdout:\n${stdout}\nstderr:\n${stderr}`))
+    }, 10_000)
+
+    const onEarlyClose = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(
+        new Error(
+          `dist/index.js 提前退出 (code=${code}, signal=${signal})\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+        ),
+      )
+    }
+
+    child.once('close', onEarlyClose)
+    child.once('error', (err) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(err)
+    })
+
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk
+    })
+
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk
+      if (settled) return
+      const m = /listening on (http:\/\/[^\s/]+:\d+)\/mcp/.exec(stdout)
+      if (!m) return
+      settled = true
+      clearTimeout(timer)
+      child.off('close', onEarlyClose)
+      const baseUrl = m[1]
+      let stopPromise: Promise<number | null> | null = null
+      const stop = () => {
+        if (stopPromise) return stopPromise
+        if (closed) {
+          stopPromise = Promise.resolve(closedCode)
+          return stopPromise
+        }
+        stopPromise = new Promise<number | null>((resolveClose) => {
+          const killTimer = setTimeout(() => child.kill('SIGKILL'), 5_000)
+          killTimer.unref()
+          child.once('close', (code) => {
+            clearTimeout(killTimer)
+            resolveClose(code)
+          })
+          child.kill('SIGTERM')
+        })
+        return stopPromise
+      }
+      resolve({ child, baseUrl, stop })
+    })
+  })
+}
+
+function parseToolJson(result: unknown): Record<string, unknown> {
+  const r = result as { content: Array<{ type: string; text: string }>; isError?: boolean }
+  assert.notEqual(r.isError, true, `工具返回错误: ${r.content.map((c) => c.text).join('\n')}`)
+  return JSON.parse(r.content.map((c) => c.text).join('\n')) as Record<string, unknown>
+}
+
+test('E2E: dist/index.js 完整工作流（鉴权、建读改搜、快照还原、回收站与 SIGTERM 优雅退出）', async () => {
+  const sb = makeSandbox()
+  const token = 'e2e-secret-token-2026'
+  let proc: RunningProcess | undefined
+
+  try {
+    proc = await startDistServer({
+      VAULT_PATH: sb.vault,
+      SNAPSHOT_DIR: sb.snapshots,
+      HOST: '127.0.0.1',
+      PORT: '0',
+      AUTH_TOKEN: token,
+    })
+
+    // 1. /healthz 免鉴权，版本号与 package.json 一致
+    const healthRes = await fetch(`${proc.baseUrl}/healthz`)
+    assert.equal(healthRes.status, 200)
+    const health = (await healthRes.json()) as {
+      status: string
+      version: string
+      tools: number
+    }
+    assert.equal(health.status, 'ok')
+    assert.equal(health.version, PKG_VERSION)
+    assert.equal(health.tools, 15)
+
+    // 2. 无 token 访问 /mcp 被 401 拒绝
+    const unauth = await fetch(`${proc.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(unauth.status, 401)
+
+    // 3. 真实 MCP Client 连 /mcp/（带尾斜杠）走完整读写闭环
+    const client = new Client({ name: 'e2e-client', version: '0.0.0' })
+    const transport = new StreamableHTTPClientTransport(new URL(`${proc.baseUrl}/mcp/`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    })
+    await client.connect(transport)
+    try {
+      assert.equal(client.getServerVersion()?.version, PKG_VERSION)
+
+      const notePath = '技术/运维/e2e 验证笔记.md'
+      const initialContent = [
+        '---',
+        '# 保留注释',
+        'date: 2026-12-05',
+        'status: draft',
+        'legacy: drop-me',
+        '---',
+        '# 总览',
+        '',
+        '## 配置段落',
+        '服务监听端口 38472',
+        '尾部行',
+        '',
+      ].join('\n')
+
+      // create
+      const created = parseToolJson(
+        await client.callTool({
+          name: 'notes_write',
+          arguments: { path: notePath, content: initialContent, mode: 'create' },
+        }),
+      )
+      assert.equal(created.path, notePath)
+
+      // map -> 拿大纲行号与总行数
+      const mapped = parseToolJson(
+        await client.callTool({ name: 'notes_map', arguments: { path: notePath } }),
+      )
+      assert.equal(mapped.totalLines, 11)
+      assert.equal('content' in mapped, false)
+
+      // read (行区间分段读) -> 拿局部原文、frontmatter 与全文 etag
+      const slice = parseToolJson(
+        await client.callTool({
+          name: 'notes_read',
+          arguments: { path: notePath, startLine: 9, endLine: 10 },
+        }),
+      )
+      assert.equal(slice.content, '## 配置段落\n服务监听端口 38472')
+      assert.equal((slice.frontmatter as Record<string, unknown>).status, 'draft')
+
+      // replace_lines -> 用分段读拿到的 etag 精确改第 10 行
+      const replaced = parseToolJson(
+        await client.callTool({
+          name: 'notes_replace_lines',
+          arguments: {
+            path: notePath,
+            startLine: 10,
+            endLine: 10,
+            newStr: '服务监听端口 38472 (Updated)',
+            etag: slice.etag,
+          },
+        }),
+      )
+      const firstSnapshotId = replaced.snapshotId as string
+      assert.ok(firstSnapshotId)
+
+      // frontmatter_set -> 批量修改 + 删除，保留注释与日期，并断言落盘结果
+      parseToolJson(
+        await client.callTool({
+          name: 'notes_frontmatter_set',
+          arguments: {
+            path: notePath,
+            fields: { status: 'published', version: 'v1.3.0' },
+            remove: ['legacy'],
+            etag: replaced.etag,
+          },
+        }),
+      )
+      const afterFm = readFileSync(join(sb.vault, notePath), 'utf8')
+      assert.match(afterFm, /# 保留注释/)
+      assert.match(afterFm, /date: 2026-12-05/)
+      assert.match(afterFm, /status: published/)
+      assert.match(afterFm, /version: v1\.3\.0/)
+      assert.doesNotMatch(afterFm, /legacy/)
+
+      // search -> ignoreCase + contextLines 命中修改后的内容
+      const searchRes = parseToolJson(
+        await client.callTool({
+          name: 'notes_search',
+          arguments: { query: 'updated', ignoreCase: true, contextLines: 1 },
+        }),
+      )
+      const hits = searchRes.hits as Array<{
+        path: string
+        line: number
+        text: string
+        before: string[]
+        after: string[]
+      }>
+      assert.equal(hits.length, 1)
+      assert.equal(hits[0].path, notePath)
+      assert.deepEqual(hits[0].before, ['## 配置段落'])
+      assert.deepEqual(hits[0].after, ['尾部行'])
+
+      // snapshots + restore -> 回滚到最初创建的内容
+      const snaps = parseToolJson(
+        await client.callTool({ name: 'notes_snapshots', arguments: { path: notePath } }),
+      ).snapshots as Array<{ id: string }>
+      assert.equal(snaps.length, 2)
+
+      parseToolJson(
+        await client.callTool({
+          name: 'notes_restore',
+          arguments: { snapshotId: firstSnapshotId },
+        }),
+      )
+      assert.equal(readFileSync(join(sb.vault, notePath), 'utf8'), initialContent)
+
+      // delete -> trash list / preview / restore
+      parseToolJson(await client.callTool({ name: 'notes_delete', arguments: { path: notePath } }))
+      const trashList = parseToolJson(await client.callTool({ name: 'notes_trash', arguments: {} }))
+      assert.deepEqual(trashList.entries, [notePath])
+
+      const preview = parseToolJson(
+        await client.callTool({
+          name: 'notes_trash',
+          arguments: { path: notePath, action: 'preview' },
+        }),
+      )
+      assert.match(preview.preview as string, /服务监听端口 38472/)
+
+      const restored = parseToolJson(
+        await client.callTool({
+          name: 'notes_trash',
+          arguments: { path: notePath, action: 'restore' },
+        }),
+      )
+      assert.equal(restored.restored, true)
+      assert.equal(readFileSync(join(sb.vault, notePath), 'utf8'), initialContent)
+    } finally {
+      await client.close()
+    }
+
+    // 4. SIGTERM 优雅退出，退出码为 0
+    const exitCode = await proc.stop()
+    assert.equal(exitCode, 0)
+  } finally {
+    await proc?.stop()
+    sb.cleanup()
+  }
+})
+
+test('E2E: dist/index.js 在 SNAPSHOT_DIR 与 VAULT_PATH 重叠时拒绝启动', async () => {
+  const sb = makeSandbox()
+  let child: ChildProcess | undefined
+  try {
+    const result = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
+      child = spawn(process.execPath, [DIST_ENTRY], {
+        env: buildChildEnv({
+          VAULT_PATH: sb.vault,
+          SNAPSHOT_DIR: join(sb.vault, '.snapshots'),
+          HOST: '127.0.0.1',
+          PORT: '0',
+        }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let stderr = ''
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        child?.kill('SIGKILL')
+        reject(new Error(`期望进程立即拒绝启动，但超时未退出\nstderr:\n${stderr}`))
+      }, 5_000)
+
+      child.stderr?.setEncoding('utf8')
+      child.stderr?.on('data', (c: string) => {
+        stderr += c
+      })
+      child.once('error', (err) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        reject(err)
+      })
+      child.once('close', (code) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve({ code, stderr })
+      })
+    })
+    assert.equal(result.code, 1)
+    assert.match(result.stderr, /SNAPSHOT_DIR 必须在 VAULT_PATH 之外/)
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL')
+    }
+    sb.cleanup()
+  }
+})
+
+test('E2E: dist/index.js 同时提供 Web 只读预览、实时 SSE 推送，并在存在活跃 SSE 时优雅退出', async () => {
+  const sb = makeSandbox()
+  const authToken = 'e2e-web-secret'
+  let proc: RunningProcess | undefined
+  try {
+    sb.write('notes/guide.md', '---\ntitle: 指南\n---\n# 欢迎\n\n初始正文\n')
+
+    proc = await startDistServer({
+      VAULT_PATH: sb.vault,
+      SNAPSHOT_DIR: sb.snapshots,
+      HOST: '127.0.0.1',
+      PORT: '0',
+      AUTH_TOKEN: authToken,
+    })
+
+    // 1. 静态前端构建产物正常可访问，免 AUTH_TOKEN
+    const htmlRes = await fetch(`${proc.baseUrl}/`)
+    assert.equal(htmlRes.status, 200)
+    assert.match(htmlRes.headers.get('content-type') ?? '', /text\/html/)
+    assert.match(await htmlRes.text(), /\/assets\/app\.js/)
+
+    const jsRes = await fetch(`${proc.baseUrl}/assets/app.js`)
+    assert.equal(jsRes.status, 200)
+    assert.ok((await jsRes.text()).length > 1000)
+
+    const cssRes = await fetch(`${proc.baseUrl}/assets/app.css`)
+    assert.equal(cssRes.status, 200)
+    assert.ok((await cssRes.text()).length > 500)
+
+    // 2. 只读 API 可用，且 /mcp 无 token 仍返回 401
+    const unauthMcp = await fetch(`${proc.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(unauthMcp.status, 401)
+
+    const listRes = await fetch(`${proc.baseUrl}/api/notes`)
+    assert.equal(listRes.status, 200)
+    const listBody = (await listRes.json()) as { total: number; notes: Array<{ path: string }> }
+    assert.equal(listBody.total, 1)
+    assert.equal(listBody.notes[0].path, 'notes/guide.md')
+
+    const noteUrl = `${proc.baseUrl}/api/note?path=${encodeURIComponent('notes/guide.md')}`
+    const noteRes = await fetch(noteUrl)
+    assert.equal(noteRes.status, 200)
+    const noteBody = (await noteRes.json()) as { etag: string; content: string }
+    const notMod = await fetch(noteUrl, { headers: { 'if-none-match': `"${noteBody.etag}"` } })
+    assert.equal(notMod.status, 304)
+
+    const searchRes = await fetch(`${proc.baseUrl}/api/search?q=${encodeURIComponent('初始正文')}`)
+    assert.equal(searchRes.status, 200)
+    const searchBody = (await searchRes.json()) as { hits: Array<{ path: string }> }
+    assert.equal(searchBody.hits.length, 1)
+
+    // 3. 建立 SSE 长连接后通过 MCP 写入新笔记，实时收到 change 事件
+    const sseAbort = new AbortController()
+    const sseRes = await fetch(`${proc.baseUrl}/api/events`, { signal: sseAbort.signal })
+    assert.equal(sseRes.status, 200)
+    assert.ok(sseRes.body)
+    const reader = sseRes.body.getReader()
+    const decoder = new TextDecoder()
+
+    const readUntil = async (needle: string, timeoutMs = 2000): Promise<string> => {
+      let buf = ''
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        const chunk = await Promise.race([
+          reader.read(),
+          new Promise<{ done: true; value: undefined }>((resolve) =>
+            setTimeout(() => resolve({ done: true, value: undefined }), 100),
+          ),
+        ])
+        if (chunk.value) {
+          buf += decoder.decode(chunk.value, { stream: true })
+          if (buf.includes(needle)) return buf
+        }
+        if (chunk.done) break
+      }
+      return buf
+    }
+
+    assert.match(await readUntil('event: ready'), /event: ready/)
+
+    const client = new Client({ name: 'e2e-web-sse', version: '0.0.0' })
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`${proc.baseUrl}/mcp/`), {
+        requestInit: { headers: { Authorization: `Bearer ${authToken}` } },
+      }),
+    )
+    try {
+      await client.callTool({
+        name: 'notes_write',
+        arguments: { path: 'notes/from-agent.md', content: '# Live\n', mode: 'create' },
+      })
+      const pushed = await readUntil('notes/from-agent.md')
+      assert.match(pushed, /event: change/)
+      assert.match(pushed, /notes\/from-agent\.md/)
+    } finally {
+      await client.close()
+    }
+
+    // 4. 在 SSE 连接保持打开的情况下发送 SIGTERM，子进程必须干净退出（退出码 0）
+    const exitCode = await proc.stop()
+    assert.equal(exitCode, 0)
+    sseAbort.abort()
+  } finally {
+    await proc?.stop()
+    sb.cleanup()
+  }
+})

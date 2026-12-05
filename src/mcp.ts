@@ -1,0 +1,401 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { z } from 'zod'
+import {
+  VALID_YAML_KEY_RE,
+  VaultError,
+  appendNote,
+  deleteNote,
+  listNotes,
+  listSnapshots,
+  moveNote,
+  patchFrontmatter,
+  pruneSnapshots,
+  readNote,
+  replaceInNote,
+  replaceLines,
+  restoreSnapshot,
+  writeNote,
+  type VaultCtx,
+} from './vault.ts'
+import { MAX_CONTEXT_LINES, searchNotes } from './search.ts'
+import { listTrash, readTrash } from './trash.ts'
+import { VERSION } from './version.ts'
+
+const PathArg = z.string().min(1).describe('vault 内相对路径，如 技术/运维/3x-ui 代理配置盘点.md')
+
+const FrontmatterValueArg = z
+  .union([
+    z.string(),
+    z.number().finite(),
+    z.boolean(),
+    z.null(),
+    z.array(z.unknown()),
+    z.record(z.string(), z.unknown()),
+  ])
+  .describe('JSON 值（不能为 undefined）；日期建议用 "2026-11-26" 这样的字符串')
+
+const SAFETY = [
+  '写入类工具一律先留快照（vault 之外），可用 notes_restore 还原。',
+  '覆盖已有文件必须带 etag：先 notes_read 拿到 etag 再写，文件被改过则拒绝。',
+  '没有按标题整节替换的工具。改局部用 notes_replace（精确串）或 notes_replace_lines（行号）。',
+].join('')
+
+function ok(data: unknown): { content: Array<{ type: 'text'; text: string }> } {
+  return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] }
+}
+
+function fail(err: unknown): { content: Array<{ type: 'text'; text: string }>; isError: true } {
+  const message = err instanceof Error ? err.message : String(err)
+  return { content: [{ type: 'text', text: `错误: ${message}` }], isError: true }
+}
+
+/**
+ * 工具的破坏性等级，决定发给客户端的 annotations：
+ * - read：只读，标 readOnlyHint
+ * - write：可回滚的写入（有快照），显式标非只读
+ * - destructive：会让内容从原位置消失（删除、移动、整篇覆盖），标 destructiveHint
+ */
+type ToolKind = 'read' | 'write' | 'destructive'
+
+/** 注册循环用的统一视图；run 拿到的是 schema 校验后的参数 */
+interface ToolEntry {
+  name: string
+  title: string
+  description: string
+  kind: ToolKind
+  inputSchema: Record<string, z.ZodType>
+  run: (args: Record<string, unknown>) => unknown
+}
+
+/**
+ * run 的参数类型由 inputSchema 推导：改 schema 字段名而漏改 run 体会直接类型报错，
+ * 不会像 `as never` 那样把校验整条切断。断言只有这一处——注册循环拿到的参数形状已由 schema 保证。
+ */
+function tool<S extends Record<string, z.ZodType>>(def: {
+  name: string
+  title: string
+  description: string
+  kind: ToolKind
+  inputSchema: S
+  run: (args: z.infer<z.ZodObject<S>>) => unknown
+}): ToolEntry {
+  return { ...def, run: def.run as (args: Record<string, unknown>) => unknown }
+}
+
+/** 唯一的工具清单：注册循环、/healthz 的工具数都从这份数组来 */
+function toolsFor(ctx: VaultCtx): ToolEntry[] {
+  return [
+    tool({
+      name: 'notes_list',
+      kind: 'read',
+      title: '列出笔记',
+      description: '列出 vault 内的 markdown 文件。glob 相对 vault 根，如 技术/**/*.md。',
+      inputSchema: {
+        dir: z.string().optional().describe('限定目录，相对 vault 根'),
+        glob: z.string().optional().describe('glob 过滤，如 技术/**/*.md'),
+        limit: z.number().int().positive().max(20_000).optional(),
+      },
+      run: (args) => ({ notes: listNotes(ctx, args) }),
+    }),
+    tool({
+      name: 'notes_read',
+      kind: 'read',
+      title: '读取笔记',
+      description:
+        '读取文件全文（或指定行区间）、frontmatter、总行数和 etag。写入前必须先读，拿到 etag。' +
+        '大文件建议先用 notes_map 看结构，再传 startLine/endLine 分段读取（etag 仍基于完整文件）。',
+      inputSchema: {
+        path: PathArg,
+        startLine: z.number().int().positive().optional().describe('起始行号（从 1 开始，含）'),
+        endLine: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe('结束行号（含，超出总行数时自动截断到末尾）'),
+      },
+      run: (args) => readNote(ctx, args.path, { startLine: args.startLine, endLine: args.endLine }),
+    }),
+    tool({
+      name: 'notes_map',
+      kind: 'read',
+      title: '笔记结构',
+      description: '只看标题大纲（层级 + 行号）、总行数和 etag，不回传全文，适合大文件。',
+      inputSchema: { path: PathArg },
+      run: (args) => readNote(ctx, args.path, { outlineOnly: true }),
+    }),
+    tool({
+      name: 'notes_search',
+      kind: 'read',
+      title: '搜索笔记',
+      description:
+        '按内容或文件名搜索，返回文件路径、行号和该行文本；支持正则、忽略大小写与上下文行。',
+      inputSchema: {
+        query: z.string().min(1),
+        regex: z.boolean().optional().describe('把 query 当正则'),
+        pathOnly: z.boolean().optional().describe('只匹配文件名'),
+        ignoreCase: z.boolean().optional().describe('忽略大小写（默认 false）'),
+        contextLines: z
+          .number()
+          .int()
+          .min(0)
+          .max(MAX_CONTEXT_LINES)
+          .optional()
+          .describe(`每处命中前后附带的上下文行数（0-${MAX_CONTEXT_LINES}，默认 0）`),
+        dir: z.string().optional(),
+        limit: z.number().int().positive().max(500).optional(),
+      },
+      run: async (args) => ({ hits: await searchNotes(ctx, args) }),
+    }),
+    tool({
+      name: 'notes_replace',
+      kind: 'write',
+      title: '精确替换',
+      description:
+        '把文件中一段唯一文本替换成新文本。oldStr 必须唯一命中，否则报错要求补上下文；' +
+        '确实要全替换时显式传 all=true。这是改局部内容的首选方式。',
+      inputSchema: {
+        path: PathArg,
+        oldStr: z.string().min(1).describe('要被替换的原文，需唯一命中'),
+        newStr: z.string().describe('替换成的新文本，可空串表示删除'),
+        all: z.boolean().optional().describe('替换全部命中（默认 false: 多处命中即报错）'),
+        etag: z.string().optional().describe('读取时拿到的 etag，用于检测并发修改'),
+      },
+      run: (args) => replaceInNote(ctx, args.path, args),
+    }),
+    tool({
+      name: 'notes_replace_lines',
+      kind: 'write',
+      title: '按行号替换',
+      description:
+        '替换 [startLine, endLine] 闭区间的行（行号从 1 开始，与 notes_map/notes_search 返回的一致）。' +
+        '返回被删掉的原文，便于发现误伤。',
+      inputSchema: {
+        path: PathArg,
+        startLine: z.number().int().positive(),
+        endLine: z.number().int().positive(),
+        newStr: z.string().describe('替换内容，可空串表示删除这些行'),
+        etag: z.string().optional(),
+      },
+      run: (args) => replaceLines(ctx, args.path, args),
+    }),
+    tool({
+      name: 'notes_append',
+      kind: 'write',
+      title: '追加内容',
+      description: '在文件末尾追加内容，文件不存在则创建。',
+      inputSchema: {
+        path: PathArg,
+        content: z.string(),
+        etag: z.string().optional(),
+      },
+      run: (args) => appendNote(ctx, args.path, args),
+    }),
+    tool({
+      name: 'notes_write',
+      kind: 'destructive',
+      title: '整篇写入',
+      description:
+        '创建或整篇覆盖文件。覆盖已有文件必须带 etag；' +
+        '若新内容不足原体积一半会被拒绝（疑似误覆盖），确认无误再传 allowShrink=true。',
+      inputSchema: {
+        path: PathArg,
+        content: z.string(),
+        mode: z.enum(['create', 'overwrite']),
+        etag: z.string().optional(),
+        allowShrink: z.boolean().optional(),
+      },
+      run: (args) => writeNote(ctx, args.path, args),
+    }),
+    tool({
+      name: 'notes_frontmatter_set',
+      kind: 'write',
+      title: '改 frontmatter 字段',
+      description:
+        '设置或删除一个或多个 frontmatter 字段，保留注释、日期写法和正文不变。' +
+        '单字段用 key + value（或 delete=true 删除），多字段可用 fields / remove 一次完成。',
+      inputSchema: {
+        path: PathArg,
+        key: z
+          .string()
+          .min(1)
+          .regex(VALID_YAML_KEY_RE, 'frontmatter 键名不能含换行、冒号、注释符、流式符号或首尾空白')
+          .optional()
+          .describe('单个字段名（与 value 或 delete=true 搭配）'),
+        value: FrontmatterValueArg.optional(),
+        delete: z.boolean().optional().describe('配合 key 使用：为 true 时删除该字段'),
+        fields: z
+          .record(
+            z
+              .string()
+              .min(1)
+              .regex(
+                VALID_YAML_KEY_RE,
+                'frontmatter 键名不能含换行、冒号、注释符、流式符号或首尾空白',
+              ),
+            FrontmatterValueArg,
+          )
+          .optional()
+          .describe('批量设置的字段键值映射'),
+        remove: z
+          .array(
+            z
+              .string()
+              .min(1)
+              .regex(
+                VALID_YAML_KEY_RE,
+                'frontmatter 键名不能含换行、冒号、注释符、流式符号或首尾空白',
+              ),
+          )
+          .optional()
+          .describe('批量删除的字段名列表'),
+        etag: z.string().optional(),
+      },
+      run: (args) => {
+        const set = Object.create(null) as Record<string, unknown>
+        if (args.fields) {
+          for (const [k, v] of Object.entries(args.fields)) {
+            set[k] = v
+          }
+        }
+        const remove: string[] = [...(args.remove ?? [])]
+        if (args.key !== undefined) {
+          if (args.delete) {
+            if (args.value !== undefined) {
+              throw new VaultError('delete=true 时不能同时提供 value')
+            }
+            remove.push(args.key)
+          } else {
+            if (args.value === undefined) {
+              throw new VaultError('frontmatter value 不能为空（若要删除字段请传 delete=true）')
+            }
+            set[args.key] = args.value
+          }
+        } else if (args.value !== undefined || args.delete) {
+          throw new VaultError('传了 value 或 delete 时必须指定 key')
+        }
+        return patchFrontmatter(ctx, args.path, { set, remove, etag: args.etag })
+      },
+    }),
+    tool({
+      name: 'notes_move',
+      kind: 'destructive',
+      title: '移动/重命名',
+      description:
+        '移动或重命名笔记。目标已存在时拒绝——覆盖已有笔记请先 notes_read 确认内容，再 notes_delete + notes_write。',
+      inputSchema: { from: PathArg, to: PathArg },
+      run: (args) => moveNote(ctx, args.from, args.to),
+    }),
+    tool({
+      name: 'notes_delete',
+      kind: 'destructive',
+      title: '删除笔记',
+      description: '删除笔记。不做真删除，内容先进回收站，可用 notes_trash 找回。',
+      inputSchema: { path: PathArg },
+      run: (args) => deleteNote(ctx, args.path),
+    }),
+    tool({
+      name: 'notes_snapshots',
+      kind: 'read',
+      title: '列出快照',
+      description: '列出写入前的历史快照，最新在前。可按 path 过滤到某一篇笔记。纯只读，不删东西。',
+      inputSchema: {
+        path: PathArg.optional().describe('只看这篇笔记的快照；缺省补 .md，与其它工具一致'),
+        limit: z.number().int().positive().max(500).optional(),
+      },
+      run: (args) => {
+        const snaps = listSnapshots(ctx, args.path)
+        return { snapshots: snaps.slice(0, args.limit ?? 20) }
+      },
+    }),
+    tool({
+      name: 'notes_snapshots_prune',
+      kind: 'destructive',
+      title: '清理过期快照',
+      description:
+        '永久删除超过 N 天的快照——这是唯一能减少快照数量的显式手段，删掉就是丢掉撤销记录，' +
+        '不可恢复。传 path 只清理这一篇，不传则清理全部笔记。回收站不受影响。',
+      inputSchema: {
+        days: z.number().int().positive().max(3650).describe('超过 N 天的快照会被删掉'),
+        path: PathArg.optional().describe('只清理这篇；缺省补 .md，与其它工具一致'),
+      },
+      run: (args) => ({
+        pruned: pruneSnapshots(ctx, args.days, args.path),
+      }),
+    }),
+    tool({
+      name: 'notes_restore',
+      kind: 'write',
+      title: '还原快照',
+      description:
+        '把某个快照还原到它原来的文件。还原前会先给当前状态再留一份快照，所以还原本身也可撤销。',
+      inputSchema: { snapshotId: z.string().min(1) },
+      run: (args) => restoreSnapshot(ctx, args.snapshotId),
+    }),
+    tool({
+      name: 'notes_trash',
+      kind: 'write',
+      title: '回收站',
+      description:
+        '删除的笔记会留在这里。不传 path 时只列出；传 path 时必须显式给 action：' +
+        'preview 看内容，restore 真正还原回 vault。',
+      inputSchema: {
+        path: z.string().min(1).optional().describe('回收站条目的相对路径；不传则只列出'),
+        action: z
+          .enum(['list', 'preview', 'restore'])
+          .optional()
+          .describe('不传或 list 只列出（不接受 path）；preview 看内容；restore 真正还原'),
+      },
+      run: (args) => {
+        if (args.path === undefined) {
+          if (args.action !== undefined && args.action !== 'list') {
+            throw new VaultError(`${args.action} 动作必须指定 path`)
+          }
+          return { entries: listTrash(ctx) }
+        }
+        if (args.action === undefined || args.action === 'list') {
+          throw new VaultError('传了 path 必须显式指定 action=preview 或 restore，避免误还原')
+        }
+        return readTrash(ctx, args.path, { preview: args.action === 'preview' })
+      },
+    }),
+  ]
+}
+
+export const TOOL_COUNT = toolsFor({ root: '', snapshots: '' }).length
+
+export function createServer(ctx: VaultCtx): McpServer {
+  const server = new McpServer(
+    { name: 'obsidian-web', version: VERSION },
+    {
+      instructions:
+        '直接读写 Obsidian vault 里 markdown 文件。' +
+        SAFETY +
+        ' 大文件先用 notes_map 看结构，确认标题和行号再动手。',
+    },
+  )
+
+  for (const tool of toolsFor(ctx)) {
+    server.registerTool(
+      tool.name,
+      {
+        title: tool.title,
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+        annotations: {
+          readOnlyHint: tool.kind === 'read',
+          destructiveHint: tool.kind === 'destructive',
+        },
+      },
+      async (args) => {
+        try {
+          return ok(await tool.run(args as Record<string, unknown>))
+        } catch (err) {
+          return fail(err)
+        }
+      },
+    )
+  }
+
+  return server
+}

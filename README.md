@@ -1,0 +1,130 @@
+# obsidian-web
+
+Obsidian Vault 的 **MCP Server** + 同端口内置**纯只读 Web 预览器**。
+
+直接读写本地 Vault 中的 Markdown 文件，**不依赖 Obsidian 客户端与 Local REST API 插件**，可跑在无头服务器 / 容器里；Agent 写入或外部改盘时，预览器实时刷新。
+
+## 核心特性
+
+### 只读 Web 预览器
+
+- **三栏布局**：左侧文件树 + 正文/文件名搜索，中间正文 + 折叠式 Frontmatter 属性面板，右侧大纲 TOC（ScrollSpy 跟随）
+- **响应式三档断点**：`>1024px` 三栏；`769–1024px` 左栏收窄、右栏默认收起；`≤768px` 左右栏改为抽屉，点遮罩 / `Esc` / 打开笔记自动收起，适配 iOS 刘海与底部横条
+- **Obsidian 语法渲染**：支持 `[[双链]]`（短名/路径/别名/`#标题` 锚点/未解析标记）、Callout（含可折叠区块）、GFM 表格与任务列表、代码块语法高亮与一键复制；不支持 `$...$` 数学公式（避免运维脚本里的环境变量被渲染）；HTML 全量经 DOMPurify 消毒
+- **精准搜索与定位**：支持正文/文件名切换、区分大小写开关、`Cmd/Ctrl+K` 快速切换器；点击搜索命中项可精准定位并高亮对应行（含代码块、表格、Frontmatter 属性、折叠 Callout 自动展开）
+- **实时同步与降级**：MCP 写入/删除/移动/还原经 SSE 推送；仅在有在线客户端时按需轮询兜底外部改盘；心跳超时或断连时前端自动降级短轮询，恢复后切回纯推送
+- **主题与阅读体验**：默认暗色，支持一键切换浅色主题；原位静默刷新保留当前阅读滚动位置
+
+### MCP Server（安全优先）
+
+- **15 个工具覆盖日常读写与撤销**：列举、分段读取、大纲浏览、ripgrep 全文搜索、精确串替换、行号区间替换、追加、整篇写入、YAML AST frontmatter 增改删、移动、软删除、快照查询/清理/还原、回收站预览与还原
+- **多层写入守卫**：不提供按标题整节替换；精确替换要求唯一命中；所有写操作先留写前快照（存于 Vault 外）并原子落盘；覆盖已有文件强制 `etag` 乐观锁；整篇覆盖缩小超过 50% 自动拦截；删除进入回收站而非直接销毁
+
+## 快速开始
+
+### Docker Compose（推荐）
+
+1. 按需创建 `.env` 配置 MCP 鉴权 Token（留空则不校验 `/mcp` 身份）：
+
+```bash
+cp .env.example .env
+# 生成随机 Token 写入 AUTH_TOKEN=
+python3 -c "import secrets; print(secrets.token_hex(32))"
+```
+
+2. 按实际路径调整 `docker-compose.yml` 中的 Vault 挂载与宿主机端口（默认 `:38472 -> :3000`）。Vault 路径也可以用环境变量 `VAULT_HOST_PATH` 覆盖（写在 `.env` 或用命令行传入），然后启动：
+
+```bash
+docker compose up -d --build
+```
+
+3. 验证服务健康状态：
+
+```bash
+curl http://127.0.0.1:38472/healthz
+```
+
+启动后访问 `http://127.0.0.1:38472/` 即可使用 Web 只读预览器。
+
+### 本地开发
+
+要求 Node.js 22+：
+
+```bash
+npm install
+
+# 终端 1：启动后端服务（默认监听 :3000）
+VAULT_PATH=/path/to/your/vault SNAPSHOT_DIR=/tmp/obsidian-snapshots npm run dev
+
+# 终端 2：启动 Vite 前端开发服（带 HMR，自动代理 /api /mcp /healthz 到 :3000）
+npm run dev:web
+```
+
+生产构建（服务端编译至 `dist/`，前端打包至 `dist/web/`）：
+
+```bash
+npm run build
+VAULT_PATH=/path/to/your/vault SNAPSHOT_DIR=/tmp/obsidian-snapshots npm start
+```
+
+## 环境变量
+
+| 变量           | 默认值       | 说明                                                                              |
+| -------------- | ------------ | --------------------------------------------------------------------------------- |
+| `VAULT_PATH`   | `/vault`     | Vault 根目录，不存在则启动失败                                                    |
+| `SNAPSHOT_DIR` | `/snapshots` | 快照与回收站目录，**必须位于 Vault 之外**                                         |
+| `PORT`         | `3000`       | 服务监听端口                                                                      |
+| `HOST`         | `0.0.0.0`    | 服务监听地址                                                                      |
+| `AUTH_TOKEN`   | 无           | 设置后 `/mcp` 与 `/mcp/` 必须带 `Authorization: Bearer <token>`；未设则不校验身份 |
+
+## 路由与接口
+
+| 路径                            | 方法   | 说明                                                                     |
+| ------------------------------- | ------ | ------------------------------------------------------------------------ |
+| `/`、`/index.html`、`/assets/*` | `GET`  | 只读 Web 预览器静态资源（笔记导航走 `/?note=<path>`）                    |
+| `/api/notes`                    | `GET`  | 列出 Vault 中所有笔记元数据                                              |
+| `/api/note?path=...`            | `GET`  | 读取单篇笔记内容、Frontmatter 与 ETag（支持 `If-None-Match` 返回 `304`） |
+| `/api/search?q=...`             | `GET`  | 字面量全文或路径搜索（支持 `mode=content\|path`、`caseSensitive=1`）     |
+| `/api/events`                   | `GET`  | SSE 实时变更事件流（`ready` / `change` / `ping`）                        |
+| `/mcp`、`/mcp/`                 | `POST` | 无状态 Streamable HTTP MCP 端点（配置 `AUTH_TOKEN` 时强制 Bearer 鉴权）  |
+| `/healthz`                      | `GET`  | 免鉴权健康检查（返回状态、版本号、工具数与运行时长）                     |
+
+> Web 预览路由仅提供只读查询，不暴露任何写入、快照或回收站操作；对外暴露时建议配合反向代理或网关做访问控制。
+
+## MCP 接入配置
+
+支持 `/mcp` 与 `/mcp/` 两种路径：
+
+```json
+{
+  "mcpServers": {
+    "obsidian": {
+      "url": "http://127.0.0.1:38472/mcp/",
+      "headers": {
+        "Authorization": "Bearer <AUTH_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+### 工具一览（15 个）
+
+| 类型                                    | 工具                                                                                                            |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| **只读**（`readOnlyHint: true`）        | `notes_list`、`notes_read`、`notes_map`、`notes_search`、`notes_snapshots`                                      |
+| **可回滚写入**（`readOnlyHint: false`） | `notes_replace`、`notes_replace_lines`、`notes_append`、`notes_frontmatter_set`、`notes_restore`、`notes_trash` |
+| **破坏性**（`destructiveHint: true`）   | `notes_write`、`notes_move`、`notes_delete`、`notes_snapshots_prune`                                            |
+
+## 开发与校验命令
+
+```bash
+npm run typecheck      # 全量类型检查（tsconfig / tsconfig.build / tsconfig.web）
+npm run lint           # ESLint（含 react-hooks 规则）
+npm run format:check   # Prettier 格式检查
+npm test               # 单元与集成测试（node:test + tsx）
+npm run test:e2e       # 构建产物并拉起真实进程跑端到端测试
+npm run build          # 构建服务端 dist/ 与前端 dist/web/
+```
+
+更详细的架构约束、安全模型实现细节与发版自检流程见 [AGENTS.md](./AGENTS.md)。

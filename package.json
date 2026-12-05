@@ -1,0 +1,55 @@
+{
+  "name": "obsidian-web",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Obsidian vault MCP server with built-in read-only Web previewer, real-time sync, write guards, and snapshots",
+  "main": "dist/index.js",
+  "scripts": {
+    "start": "node dist/index.js",
+    "dev": "tsx watch src/index.ts",
+    "dev:web": "vite",
+    "build:web": "vite build",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && npm run build:web",
+    "test": "node --import tsx --test --test-timeout=20000 test/*.test.ts",
+    "test:e2e": "npm run build && node --import tsx --test --test-timeout=20000 test/e2e/*.test.ts",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.build.json --noEmit && tsc -p tsconfig.web.json --noEmit"
+  },
+  "keywords": [
+    "obsidian",
+    "mcp",
+    "vault"
+  ],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/dompurify": "^3.0.5",
+    "@types/jsdom": "^30.0.0",
+    "@types/node": "^25.9.1",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "dompurify": "^3.5.1",
+    "eslint": "^10.4.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "highlight.js": "^11.12.0",
+    "jsdom": "^31.0.1",
+    "marked": "^18.4.0",
+    "prettier": "^3.8.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsx": "^4.22.3",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.59.4",
+    "vite": "^8.4.1"
+  }
+}

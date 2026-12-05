@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { mkdirSync, symlinkSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { ConfigError, parseConfig, pathsOverlap } from '../src/config.ts'
+import { makeSandbox } from './helpers.ts'
+
+test('pathsOverlap 在 VAULT_PATH 经符号链接且 SNAPSHOT_DIR 尚未创建时仍能判出重叠', () => {
+  const sb = makeSandbox()
+  try {
+    const linkVault = join(dirname(sb.vault), 'vault-link')
+    symlinkSync(sb.vault, linkVault)
+
+    // linkVault/new-snaps 尚未创建，经软链指向 sb.vault 内部
+    assert.equal(pathsOverlap(sb.vault, join(linkVault, 'new-snaps')), true)
+    assert.equal(pathsOverlap(linkVault, join(sb.vault, 'nested', 'snaps')), true)
+    assert.equal(pathsOverlap(sb.vault, sb.snapshots), false)
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('parseConfig 校验 PORT、AUTH_TOKEN 与目录重叠守卫', () => {
+  const sb = makeSandbox()
+  try {
+    const ok = parseConfig({
+      VAULT_PATH: sb.vault,
+      SNAPSHOT_DIR: sb.snapshots,
+      PORT: '38472',
+      HOST: '127.0.0.1',
+      AUTH_TOKEN: 'secret-token',
+    })
+    assert.equal(ok.port, 38472)
+    assert.equal(ok.host, '127.0.0.1')
+    assert.equal(ok.authToken, 'secret-token')
+
+    // 空白 PORT 不得静默变成 0
+    for (const badPort of ['   ', '-1', '70000', '3000.5', '1e3', 'abc']) {
+      assert.throws(
+        () =>
+          parseConfig({
+            VAULT_PATH: sb.vault,
+            SNAPSHOT_DIR: sb.snapshots,
+            PORT: badPort,
+          }),
+        ConfigError,
+        `PORT=${JSON.stringify(badPort)}`,
+      )
+    }
+
+    // 纯空白或带首尾空白的 AUTH_TOKEN 必须拒绝
+    for (const badToken of ['   ', ' secret', 'secret\n']) {
+      assert.throws(
+        () =>
+          parseConfig({
+            VAULT_PATH: sb.vault,
+            SNAPSHOT_DIR: sb.snapshots,
+            AUTH_TOKEN: badToken,
+          }),
+        ConfigError,
+        `AUTH_TOKEN=${JSON.stringify(badToken)}`,
+      )
+    }
+
+    // 尚不存在的 vault 目录
+    assert.throws(
+      () =>
+        parseConfig({
+          VAULT_PATH: join(sb.vault, 'non-existent'),
+          SNAPSHOT_DIR: sb.snapshots,
+        }),
+      ConfigError,
+    )
+
+    // SNAPSHOT_DIR 位于 VAULT_PATH 内（即便尚未创建）
+    const nested = join(sb.vault, 'not-created-yet')
+    assert.throws(
+      () =>
+        parseConfig({
+          VAULT_PATH: sb.vault,
+          SNAPSHOT_DIR: nested,
+        }),
+      ConfigError,
+    )
+
+    // 独立目录正常通过
+    const sibling = join(dirname(sb.vault), 'outside-snaps')
+    mkdirSync(sibling, { recursive: true })
+    assert.equal(parseConfig({ VAULT_PATH: sb.vault, SNAPSHOT_DIR: sibling, PORT: '0' }).port, 0)
+  } finally {
+    sb.cleanup()
+  }
+})

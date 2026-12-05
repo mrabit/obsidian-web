@@ -1,0 +1,9 @@
+node_modules
+dist
+.git
+.agents
+test
+.snapshots
+.env
+.env.*
+!.env.example

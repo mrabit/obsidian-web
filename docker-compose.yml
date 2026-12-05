@@ -1,0 +1,14 @@
+services:
+  obsidian-web:
+    build:
+      context: .
+    ports:
+      - '38472:3000'
+    volumes:
+      - ${VAULT_HOST_PATH:-~/workspace/hermes/notes}:/vault
+      - ./.snapshots:/snapshots
+    environment:
+      - VAULT_PATH=/vault
+      - SNAPSHOT_DIR=/snapshots
+      - AUTH_TOKEN=${AUTH_TOKEN:-}
+    restart: unless-stopped
