@@ -139,3 +139,234 @@ test('QuickSwitcher 忽略中文输入法 IME 组词期间的 Enter 键', async 
     }
   })
 })
+
+test('NoteView 点击正文里的 tag 胶囊会回调 onOpenTag，修饰键点击保留默认行为', async () => {
+  const { NoteView } = await import('../web/src/components/NoteView.tsx')
+  await withJsdom(async (dom, createRoot) => {
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    const opened: string[] = []
+    const ref = React.createRef<HTMLElement>()
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(NoteView, {
+            notes: [],
+            viewMode: 'note',
+            currentPath: 'a.md',
+            note: {
+              path: 'a.md',
+              etag: 'e',
+              size: 1,
+              totalLines: 1,
+              content: '#homelab',
+              frontmatter: {},
+              outline: [],
+            },
+            renderedHtml:
+              '<p><a class="tag-pill" href="/?tag=homelab" data-tag="homelab">#homelab</a></p>',
+            frontmatterHighlight: null,
+            syncStatus: 'live',
+            syncTime: '',
+            readerScrollRef: ref,
+            articleContentRef: ref,
+            onScroll: () => {},
+            onToggleLeft: () => {},
+            onToggleRight: () => {},
+            onToggleTheme: () => {},
+            onGoHome: () => {},
+            onOpenNote: () => {},
+            onOpenTag: (tag: string) => opened.push(tag),
+          } as never),
+        )
+      })
+
+      const pill = container.querySelector<HTMLAnchorElement>('a.tag-pill')!
+      await act(async () => {
+        pill.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, button: 0 }))
+      })
+      assert.deepEqual(opened, ['homelab'])
+
+      // 带修饰键时不拦截，交给浏览器默认行为
+      await act(async () => {
+        pill.dispatchEvent(
+          new dom.window.MouseEvent('click', { bubbles: true, button: 0, metaKey: true }),
+        )
+      })
+      assert.deepEqual(opened, ['homelab'])
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+})
+
+test('buildTagUrl 在保留笔记参数的前提下写入或清除 tag', async () => {
+  const { buildTagUrl } = await import('../web/src/api.ts')
+  assert.equal(
+    buildTagUrl('homelab', 'notes/a.md'),
+    `/?note=${encodeURIComponent('notes/a.md')}&tag=homelab`,
+  )
+  assert.equal(buildTagUrl('ops/nginx'), '/?tag=ops%2Fnginx')
+  assert.equal(buildTagUrl(null, 'a.md'), `/?note=${encodeURIComponent('a.md')}`)
+  // URLSearchParams 把空格编码为 `+`，读取端同样用 URLSearchParams 还原
+  assert.equal(buildTagUrl('中文 标签'), '/?tag=%E4%B8%AD%E6%96%87+%E6%A0%87%E7%AD%BE')
+  assert.equal(buildTagUrl(null), '/')
+})
+
+test('FrontmatterPanel 只把 tags/tag 属性的值渲染成可点击标签，其它数组保持原样', async () => {
+  await withJsdom(async (dom, createRoot) => {
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    const opened: string[] = []
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(FrontmatterPanel, {
+            frontmatter: { tags: ['homelab', 'ops/nginx'], tag: 'solo', aliases: ['另一个名字'] },
+            highlight: null,
+            onOpenTag: (t: string) => opened.push(t),
+          }),
+        )
+      })
+
+      const tagPills = [...container.querySelectorAll<HTMLElement>('[data-tag]')]
+      assert.deepEqual(
+        tagPills.map((el) => el.dataset.tag),
+        ['homelab', 'ops/nginx', 'solo'],
+      )
+      // aliases 不是标签
+      assert.equal(
+        [...container.querySelectorAll<HTMLElement>('.fm-pill')].filter((el) => !el.dataset.tag)
+          .length,
+        1,
+      )
+
+      await act(async () => {
+        tagPills[1].click()
+      })
+      assert.deepEqual(opened, ['ops/nginx'])
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+})
+
+test('buildTagUrl 与 syncNoteUrl 组合时能保留 tag：打开笔记不应丢掉标签筛选', async () => {
+  const { buildTagUrl, buildNoteUrl } = await import('../web/src/api.ts')
+  // 打开笔记时用当前 tag 重建地址
+  assert.equal(
+    buildNoteUrl('sub/b.md', 'ops/nginx', '多段 标题'),
+    `/?note=${encodeURIComponent('sub/b.md')}&tag=ops%2Fnginx#${encodeURIComponent('多段 标题')}`,
+  )
+  assert.equal(buildNoteUrl('a.md', null), '/?note=a.md')
+  // 与 buildTagUrl 共用同一编码口径
+  assert.equal(buildTagUrl('ops/nginx', 'sub/b.md'), '/?note=sub%2Fb.md&tag=ops%2Fnginx')
+})
+
+test('FrontmatterPanel 不给纯数字、前导斜杠的值生成标签胶囊', async () => {
+  await withJsdom(async (dom, createRoot) => {
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(FrontmatterPanel, {
+            frontmatter: { tags: ['123', '/etc', 'ok', 'tail/'] },
+            highlight: null,
+            onOpenTag: () => {},
+          }),
+        )
+      })
+      assert.deepEqual(
+        [...container.querySelectorAll<HTMLElement>('[data-tag]')].map((el) => el.dataset.tag),
+        ['ok', 'tail'],
+      )
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+})
+
+test('Frontmatter 标签胶囊是 button，必须显式重置浏览器默认按钮样式（否则出现立体边框与 Arial 字体）', async () => {
+  const fs = await import('node:fs')
+  const css = fs.readFileSync(new URL('../web/src/styles.css', import.meta.url), 'utf8')
+  // 找到 .fm-pill.tag-pill 规则块
+  const match = /\.fm-pill\.tag-pill\s*\{([\s\S]*?)\}/.exec(
+    css.replace(/\.markdown-body a\.tag-pill,\s*/, ''),
+  )
+  assert.ok(match, '必须存在 .fm-pill.tag-pill 规则')
+  const block = match[1]
+  assert.match(block, /appearance:\s*none/, '必须重置 appearance')
+  assert.match(block, /border:\s*none/, '必须重置浏览器默认 border')
+  assert.match(block, /font-family:\s*inherit/, '必须继承正文字体而不是 Arial')
+})
+
+test('非标签面板入口打开笔记时，URL 里的 tag 与 activeTag 同步清除', async () => {
+  const { urlTagForNoteNavigation } = await import('../web/src/api.ts')
+  // 从文件树等入口点击（非 URL 同步）：URL 与 activeTag 都要清掉
+  assert.equal(urlTagForNoteNavigation('other', '/?note=a.md&tag=ops', false), null)
+  // 从标签面板入口：保留当前 URL 上的 tag
+  assert.equal(urlTagForNoteNavigation('tag-panel', '/?note=a.md&tag=ops', false), 'ops')
+  // 来自 URL 同步（深链 / 前进后退）：即便不是标签面板入口也要保住 tag，否则深链会被规范化抹掉
+  assert.equal(urlTagForNoteNavigation('other', '/?note=a.md&tag=ops', true), 'ops')
+  // URL 本来就没有 tag
+  assert.equal(urlTagForNoteNavigation('tag-panel', '/?note=a.md', false), null)
+})
+
+test('FrontmatterPanel 不为布尔/对象值生成 tag 胶囊（与后端只收 string|number 一致）', async () => {
+  await withJsdom(async (dom, createRoot) => {
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(FrontmatterPanel, {
+            frontmatter: { tags: [true, { a: 1 }, 'ok'], tag: true },
+            highlight: null,
+            onOpenTag: () => {},
+          }),
+        )
+      })
+      assert.deepEqual(
+        [...container.querySelectorAll<HTMLElement>('[data-tag]')].map((el) => el.dataset.tag),
+        ['ok'],
+      )
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+})
+
+test('FrontmatterPanel 不为布尔/null 的 tag 值渲染空行或胶囊', async () => {
+  await withJsdom(async (dom, createRoot) => {
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(FrontmatterPanel, {
+            frontmatter: { tag: true, tags: null },
+            highlight: null,
+            onOpenTag: () => {},
+          }),
+        )
+      })
+      assert.equal(container.querySelectorAll('[data-tag]').length, 0, '布尔/null 不应变成胶囊')
+      const vals = [...container.querySelectorAll('.fm-val')].map((el) => el.textContent)
+      assert.deepEqual(vals, ['true', ''], '布尔值按原文显示，null 渲染为空')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+})
+
+test('buildTagUrl 保留当前笔记的标题锚点，点标签不应让阅读位置丢失', async () => {
+  const { buildTagUrl } = await import('../web/src/api.ts')
+  assert.equal(
+    buildTagUrl('ops', 'a.md', '配置'),
+    `/?note=a.md&tag=ops#${encodeURIComponent('配置')}`,
+  )
+  // 没有 hash 时不多出 #
+  assert.equal(buildTagUrl('ops', 'a.md'), '/?note=a.md&tag=ops')
+  assert.equal(buildTagUrl(null, 'a.md', 'x'), `/?note=a.md#x`)
+})

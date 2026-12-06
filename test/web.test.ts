@@ -292,3 +292,73 @@ test('/api/events 实时推送 MCP 写入与外部改盘，AUTH_TOKEN 不影响 
     },
   )
 })
+
+test('/api/tags 返回全库标签倒排索引，支持展开父标签取笔记路径，并拒绝非 GET', async () => {
+  await withWebServer(async ({ url, sb }) => {
+    sb.write('a.md', '---\ntags:\n  - homelab\n  - ops\n---\n正文 #ops\n')
+    sb.write('sub/b.md', '#homelab\n')
+    sb.write('c.md', '#ops/nginx\n')
+    sb.write('.obsidian/hidden.md', '#shouldnotappear\n')
+
+    const res = await fetch(`${url}/api/tags`)
+    assert.equal(res.status, 200)
+    assert.equal(res.headers.get('cache-control'), 'no-store')
+    const body = (await res.json()) as {
+      tags: Array<{ tag: string; count: number; paths: string[] }>
+      total: number
+    }
+    assert.equal(body.total, 3)
+    const byTag = new Map(body.tags.map((t) => [t.tag, t]))
+    assert.equal(byTag.get('homelab')?.count, 2)
+    assert.deepEqual(byTag.get('homelab')?.paths, ['a.md', 'sub/b.md'])
+    assert.equal(byTag.get('ops/nginx')?.count, 1)
+    assert.equal(byTag.has('shouldnotappear'), false)
+    assert.deepEqual(
+      body.tags.map((t) => t.tag),
+      ['homelab', 'ops', 'ops/nginx'],
+    )
+
+    // 按标签展开笔记路径（含子标签）
+    const expanded = await fetch(`${url}/api/tags?tag=${encodeURIComponent('ops')}`)
+    assert.equal(expanded.status, 200)
+    const expandedBody = (await expanded.json()) as { tag: string; paths: string[] }
+    assert.equal(expandedBody.tag, 'ops')
+    assert.deepEqual(expandedBody.paths, ['a.md', 'c.md'])
+
+    const missing = await fetch(`${url}/api/tags?tag=nope`)
+    assert.deepEqual(((await missing.json()) as { paths: string[] }).paths, [])
+
+    assert.equal((await fetch(`${url}/api/tags`, { method: 'POST' })).status, 405)
+    assert.equal(
+      (await fetch(`${url}/api/tags`, { method: 'HEAD' })).headers.get('content-type'),
+      'application/json; charset=utf-8',
+    )
+  })
+})
+
+test('/api/tags?tag= 回显的 tag 去掉尾随斜杠与前导 #', async () => {
+  await withWebServer(async ({ url, sb }) => {
+    sb.write('a.md', '#ops/nginx\n')
+    sb.write('b.md', '#ops\n')
+    for (const q of ['ops/', '%23ops', 'ops']) {
+      const res = await fetch(`${url}/api/tags?tag=${q}`)
+      const body = (await res.json()) as { tag: string; paths: string[] }
+      assert.equal(body.tag, 'ops', `tag=${q} 应规范化为 ops`)
+      assert.deepEqual(body.paths, ['a.md', 'b.md'])
+    }
+  })
+})
+
+test('/api/tags?tag= 的查询词规范化：去 # 后也要去空白，且路径排序与索引一致', async () => {
+  await withWebServer(async ({ url, sb }) => {
+    sb.write('z.md', '#ops\n')
+    sb.write('a.md', '#ops\n')
+    sb.write('M.md', '#ops\n')
+
+    const res = await fetch(`${url}/api/tags?tag=${encodeURIComponent('# ops')}`)
+    const body = (await res.json()) as { tag: string; paths: string[] }
+    assert.equal(body.tag, 'ops', '回显的 tag 不应带残留空白')
+    // localeCompare 口径：小写/大写按语言规则排，而不是 UTF-16 码点
+    assert.deepEqual(body.paths, ['a.md', 'M.md', 'z.md'])
+  })
+})

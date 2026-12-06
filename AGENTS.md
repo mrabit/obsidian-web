@@ -18,7 +18,7 @@ npm run dev                   # tsx watch，默认读 VAULT_PATH
 npm run dev:web               # Vite 前端开发服（带 HMR，代理 /api /mcp /healthz 到 :3000）
 npx eslint . && npx prettier --check .
 
-# Docker
+# Docker（会重启正在运行的容器，需先经用户同意）
 docker compose up -d --build  # 监听 :38472，mount 见 docker-compose.yml
 ```
 
@@ -31,10 +31,12 @@ src/version.ts  单一版本号来源（读 package.json）与运行时长
 src/atomic.ts   原子写入：同目录隐藏临时文件 + rename，失败不留半截文件
 src/snapshot.ts 写入前快照 + 回收站（都在 vault 之外）
 src/search.ts   搜索模块：优先异步 ripgrep，无 rg 时自动回退纯 JS（含 ReDoS 防护）
+src/tags.ts     标签索引：合并 frontmatter tags/tag 与正文 #tag，按文件内容哈希 + 元数据增量缓存（同步 IO），父标签按 Obsidian 语义展开子标签
+src/tag-syntax.ts  标签词法（前后端共用）：marked inline extension、边界规则、token 树遍历；单一实现避免双 parser 漂移
 src/vault.ts    纯函数式 vault 操作，所有守卫、YAML AST frontmatter 读写与可选 onChange 通知钩子
 src/trash.ts    回收站列举与还原（还原触发 onChange）
 src/events.ts   进程内 Vault 变更广播中心（VaultChangeHub）：MCP 即时推送 + 有 SSE 连接时按需轮询兜底 + 25s ping 心跳
-src/web.ts      纯只读 Web 静态服务、/api/notes、/api/note（If-None-Match 304）、/api/search、/api/events（SSE）
+src/web.ts      纯只读 Web 静态服务、/api/notes、/api/note（If-None-Match 304）、/api/search、/api/tags、/api/events（SSE）
 src/mcp.ts      MCP 工具注册（15 个工具）
 src/http.ts     无状态 Streamable HTTP（POST /mcp + GET /healthz + 只读 Web/SSE），包装 server.close() 防 SSE 挂起
 src/config.ts   环境变量解析与启动守卫（pathsOverlap / PORT / AUTH_TOKEN）
@@ -42,7 +44,11 @@ src/index.ts    服务入口
 web/            Web 预览器源码（Vite + React + TS + marked + highlight.js + DOMPurify），构建时打包进 dist/web/
 ```
 
-分层原则：`vault.ts` 是纯逻辑（接受 ctx 里的 root/snapshots，不读环境变量），`mcp.ts` 只做参数校验和错误包装，`web.ts` 仅暴露只读查询与 SSE，`http.ts` 只做传输。前端打包及浏览器渲染库全部放在 `devDependencies`，运行期生产依赖零增加。测试全部走真实临时目录，不 mock 文件系统。
+分层原则：`vault.ts` 是纯逻辑（接受 ctx 里的 root/snapshots，不读环境变量），`mcp.ts` 只做参数校验和错误包装，`web.ts` 仅暴露只读查询与 SSE，`http.ts` 只做传输。
+
+**运行期依赖例外**：`marked` 原本只在 `devDependencies`（前端打包用），后来为了消除「后端正则扫描」与「前端 marked 渲染」两套标签解析实现之间的漂移，把 `marked` 移入 `dependencies`，让 `src/tag-syntax.ts` 成为前后端共用的唯一词法实现。除此之外运行期生产依赖零增加。
+
+测试全部走真实临时目录，不 mock 文件系统。
 
 ## 写入安全模型
 
@@ -114,13 +120,13 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 
 `AUTH_TOKEN` 存在时，所有 `/mcp` 和 `/mcp/` 请求必须带 `Authorization: Bearer <token>`（auth-scheme 大小写不敏感，按 RFC 7235），比较用 `timingSafeEqual`（定长比较，不泄漏前缀）。`/healthz` 始终免鉴权，供容器 HEALTHCHECK 用。
 
-Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/api/note`、`/api/search`、`/api/events`）**只提供只读查询、不暴露任何写入/快照/回收站能力**，暂不做独立鉴权，由外层反向代理网关负责访问控制。未知路径继续严格返回 `404`（不做 SPA fallback，笔记导航走 `/?note=...` 查询参数）。
+Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/api/note`、`/api/search`、`/api/tags`、`/api/events`）**只提供只读查询、不暴露任何写入/快照/回收站能力**，暂不做独立鉴权，由外层反向代理网关负责访问控制。未知路径继续严格返回 `404`（不做 SPA fallback，笔记导航走 `/?note=...` 查询参数）。
 
 没设 `AUTH_TOKEN` 时服务**不做任何校验**——任何能访问 `:38472` 的机器都能读写删整个 vault。启动日志会明确打印 `(auth: NONE)` 警告。token 放在仓库根的 `.env`（已 gitignore，权限 600），由 compose 的 `AUTH_TOKEN=${AUTH_TOKEN:-}` 注入。
 
 ## Web 预览器与实时同步
 
-- **前端构建**：Vite + React + TypeScript 打包至 `dist/web/`，默认暗色并支持浅色切换；支持三栏布局（文件树+全文/文件名搜索、正文+Frontmatter 属性、大纲 TOC ScrollSpy）、`Cmd/Ctrl+K` 快搜、`[[双链]]` 站内跳转、Obsidian Callout、代码块高亮与一键复制；不支持 `$...$` 数学公式解析（避免运维脚本里的环境变量被渲染）；HTML 输出全量经 DOMPurify 消毒。
+- **前端构建**：Vite + React + TypeScript 打包至 `dist/web/`，默认暗色并支持浅色切换；支持三栏布局（文件树+全文/文件名搜索+标签面板、正文+Frontmatter 属性、大纲 TOC ScrollSpy）、`Cmd/Ctrl+K` 快搜、`[[双链]]` 站内跳转、正文 `#标签` 与 Frontmatter `tags` 值可点击（左栏标签面板列笔记，`/?tag=xxx` 深链）、Obsidian Callout、代码块高亮与一键复制；不支持 `$...$` 数学公式解析（避免运维脚本里的环境变量被渲染）；HTML 输出全量经 DOMPurify 消毒。
 - **响应式三档断点**：`>1024px` 为原始三栏；`769–1024px` 左栏收窄至 236px、右栏默认收起（`App.tsx` 用 `rightCollapsedOverride: boolean | null`，`null` 跟随断点，用户手动切换后跨断点保持其意图）；`≤768px` 左右栏改为离屏抽屉（`position:fixed` + `translateX`，宽 `min(85vw, 300px)`），由独立的 `mobileDrawer` 状态驱动，不使用桌面 `leftCollapsed`/`rightCollapsed`；点遮罩、`Esc`、开笔记、跳大纲、`Cmd/Ctrl+K`、浏览器前进/后退都会自动收起。
 - **响应的两个坑**：移动端给 `.toc-item` 加高度只能用 `padding`，改 `display:flex` 会废掉基样式的单行省略号。安全区适配（`env(safe-area-inset-*)`）依赖 `web/index.html` 的 `viewport-fit=cover`，删掉它所有 iOS 安全区样式会静默失效；安全区只能加在贴视口边缘的 `.topbar` / `.reader-scroll` 上，**不能加在侧栏**——`border-box` 下 padding 会算进 width，右栏收起（`width:0`）时还会被撑出一条露出来。`.topbar` 在 `border-box` 下的高度用 `calc(46px + env(safe-area-inset-top))`，不能用固定 `min-height`。`#sync-label` 是 live region，移动端只能视觉隐藏（`clip-path`），`display:none` 会连读屏一起消失。
 - **实时同步双保险 + 反代降级**：MCP 写/删/移/还原成功后经 `VaultChangeHub.notify()` 毫秒级推送 `event: change`；仅在有活跃 SSE 客户端时启动 1.5s 按需轮询兜底外部改盘，无客户端零后台开销；前端检测 35s 无 `ready`/`ping`/`change` 或断连时自动降级短轮询，SSE 恢复后自动切回纯推送。
@@ -161,6 +167,9 @@ Dockerfile 的 HEALTHCHECK 打这个接口，`docker ps` 的 `(healthy)` 来自�
 
 ## 已知约束
 
+- **标签索引是同步全库扫描**：`buildTagIndex` 在有缓存时只读文件元数据，但任一笔记内容变化会让该篇重新 `readFileSync` + `marked.lexer()`，且目录遍历本身是同步的。vault 规模在数千篇内可接受；再大要考虑改成异步 IO + 并发上限（当前是有意取舍，不是遗漏）。
+- **标签索引缓存按 vault 路径累积**：`noteCache` 以 `ctx.root` 为键，单 vault 生产部署无影响；多 workspace 的测试进程里会留残留条目，测试用 `resetTagIndexCache()` 清理。
+
 - **tsconfig 必须显式写 `"types": ["node"]`**：`moduleResolution: bundler` 下 TS 6 不会自动发现 `@types/node`，漏掉会报一片 `TS2591 Cannot find name 'node:crypto'`。`tsconfig.build.json` 还需显式 `noEmit: false`，否则继承测试配置后构建不产生产物；根 `tsconfig.json` 需保留 `"jsx": "react-jsx"` 供 `tsx` 跑 React 组件单测，同时排除 `web/src/main.tsx` 避免将 Vite 环境类型泄露到服务端校验中。
 - 测试用 `node --import tsx --test`：`--experimental-strip-types` 不支持参数属性等 TS 语法。
 - **新增工具必须走 `tool()` 包装**：`run` 的参数类型由 `inputSchema` 推导，改 schema 字段名漏改 `run` 体会直接类型报错。别在 `run` 里对 `args` 做 `as never` / `as X` 断言——那会把 schema 和 vault 函数之间的类型校验整条切断，越界守卫随之失效。
@@ -177,4 +186,4 @@ Dockerfile 的 HEALTHCHECK 打这个接口，`docker ps` 的 `(healthy)` 来自�
    ```
 3. **文档与清单同步**：若增删工具、调整安全守卫、变更环境变量或 `annotations`，同步更新 `README.md`、`AGENTS.md` 与 `test/mcp.test.ts` 的工具清单测试。
 4. **检查提交范围**：用 `git status` 和 `git diff --staged` 核对，确认未误提交 `.env`（含 `AUTH_TOKEN`）、`.snapshots/`、`dist/` 或临时文件。
-5. **容器构建与健康验证（需发版部署时）**：执行 `docker compose up -d --build`，确认 `GET http://127.0.0.1:38472/healthz` 返回的 `version` 与 `package.json` 一致、`status` 为 `ok`、`docker ps` 显示 `(healthy)`，且容器启动日志未出现意外的 `(auth: NONE)` 警告。
+5. **容器构建与健康验证（需发版部署时，且必须先经用户同意）**：第 1–4 步是本地校验，AI 可自行完成；**本步会重启正在运行的容器，属于对用户环境的改动，未经用户明确同意不得执行**——只做代码改动、未经用户要求部署时，到此为止，把「可以发版」的判断权交给用户。得到同意后再执行 `docker compose up -d --build`，确认 `GET http://127.0.0.1:38472/healthz` 返回的 `version` 与 `package.json` 一致、`status` 为 `ok`、`docker ps` 显示 `(healthy)`，且容器启动日志未出现意外的 `(auth: NONE)` 警告。

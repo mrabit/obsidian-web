@@ -4,20 +4,29 @@ import {
   searchVault,
   type NoteListItem,
   type SearchHitItem,
+  type TagEntryItem,
 } from '../api.ts'
 import { buildNoteTree, type TreeNode } from '../tree.ts'
+import { TagPanel } from './TagPanel.tsx'
 
 export interface SidebarProps {
   collapsed: boolean
-  activeTab: 'files' | 'search'
+  activeTab: 'files' | 'search' | 'tags'
   searchFocusSeq: number
   notes: NoteListItem[]
+  tags: TagEntryItem[]
+  tagsLoaded: boolean
+  tagsError: string | null
+  activeTag: string | null
   currentPath: string | null
   expandedFolders: Set<string>
   scrollActiveSeq: number
   onGoHome: () => void
   onOpenQuickSwitcher: () => void
-  onTabChange: (tab: 'files' | 'search') => void
+  onTabChange: (tab: 'files' | 'search' | 'tags') => void
+  onSelectTag: (tag: string | null) => void
+  onRetryTags: () => void
+  onOpenTagNote: (path: string) => void
   onToggleFolder: (folderPath: string) => void
   onExpandAll: () => void
   onCollapseAll: () => void
@@ -129,12 +138,19 @@ export function Sidebar({
   activeTab,
   searchFocusSeq,
   notes,
+  tags,
+  tagsLoaded,
+  tagsError,
+  activeTag,
   currentPath,
   expandedFolders,
   scrollActiveSeq,
   onGoHome,
   onOpenQuickSwitcher,
   onTabChange,
+  onSelectTag,
+  onRetryTags,
+  onOpenTagNote,
   onToggleFolder,
   onExpandAll,
   onCollapseAll,
@@ -267,6 +283,16 @@ export function Sidebar({
           onClick={() => onTabChange('search')}
         >
           搜索
+        </button>
+        <button
+          type="button"
+          className={`tab-btn${activeTab === 'tags' ? ' is-active' : ''}`}
+          data-tab="tags"
+          role="tab"
+          aria-selected={activeTab === 'tags'}
+          onClick={() => onTabChange('tags')}
+        >
+          标签
         </button>
       </div>
 
@@ -408,6 +434,22 @@ export function Sidebar({
             )
           })}
         </div>
+      </section>
+
+      <section
+        id="panel-tags"
+        className={`sidebar-panel${activeTab === 'tags' ? ' is-active' : ''}`}
+      >
+        <TagPanel
+          tags={tags}
+          tagsLoaded={tagsLoaded}
+          tagsError={tagsError}
+          onRetry={onRetryTags}
+          activeTag={activeTag}
+          currentPath={currentPath}
+          onSelectTag={onSelectTag}
+          onOpenNote={onOpenTagNote}
+        />
       </section>
     </aside>
   )

@@ -16,12 +16,11 @@ import typescript from 'highlight.js/lib/languages/typescript'
 import xml from 'highlight.js/lib/languages/xml'
 import yaml from 'highlight.js/lib/languages/yaml'
 import {
-  Marked,
-  type RendererObject,
-  type Token,
-  type TokenizerAndRendererExtension,
-  type Tokens,
-} from 'marked'
+  createTagExtension,
+  createWikiLinkExtension,
+  stripNestedTags,
+} from '../../src/tag-syntax.ts'
+import { Marked, type RendererObject, type Token, type TokenizerAndRendererExtension } from 'marked'
 
 hljs.registerLanguage('bash', bash)
 hljs.registerLanguage('sh', bash)
@@ -102,6 +101,7 @@ export const SANITIZE_CONFIG = {
     'data-callout',
     'data-copy-code',
     'data-lang',
+    'data-tag',
   ],
 }
 
@@ -187,56 +187,21 @@ export function resolveWikiTarget(rawTarget: string, notePaths: string[]): strin
   return null
 }
 
-interface WikiLinkToken extends Tokens.Generic {
-  type: 'wikilink'
-  raw: string
-  target: string
-  heading: string
-  label: string
-}
-
-function createWikiLinkExtension(
+function createWikiLinkExtensionForNote(
   notePaths: string[],
   currentPath?: string,
 ): TokenizerAndRendererExtension {
-  return {
-    name: 'wikilink',
-    level: 'inline',
-    start(src: string) {
-      const idx = src.indexOf('[[')
-      return idx === -1 ? undefined : idx
-    },
-    tokenizer(src: string): WikiLinkToken | undefined {
-      const m = /^\[\[([^\]\r\n]+)\]\]/.exec(src)
-      if (!m) return undefined
-      const inner = m[1]
-      const pipeIdx = inner.indexOf('|')
-      const targetPart = (pipeIdx === -1 ? inner : inner.slice(0, pipeIdx)).trim()
-      const aliasPart = pipeIdx === -1 ? '' : inner.slice(pipeIdx + 1).trim()
-      const hashIdx = targetPart.indexOf('#')
-      const target = (hashIdx === -1 ? targetPart : targetPart.slice(0, hashIdx)).trim()
-      const heading = hashIdx === -1 ? '' : targetPart.slice(hashIdx + 1).trim()
-      const label = aliasPart || (target ? targetPart : heading || inner)
-      return {
-        type: 'wikilink',
-        raw: m[0],
-        target,
-        heading,
-        label,
-      }
-    },
-    renderer(token: Token) {
-      const t = token as WikiLinkToken
-      const resolved = t.target ? resolveWikiTarget(t.target, notePaths) : (currentPath ?? null)
-      const headingSlug = t.heading ? slugifyHeading(t.heading) : ''
-      if (!resolved) {
-        return `<span class="wikilink is-unresolved" data-unresolved="true" title="未找到笔记: ${escapeHtml(t.target)}">${escapeHtml(t.label)}</span>`
-      }
-      const href = `/?note=${encodeURIComponent(resolved)}${headingSlug ? `#${encodeURIComponent(headingSlug)}` : ''}`
-      const headingAttr = headingSlug ? ` data-note-heading="${escapeHtml(headingSlug)}"` : ''
-      return `<a class="wikilink" href="${escapeHtml(href)}" data-note-path="${escapeHtml(resolved)}"${headingAttr}>${escapeHtml(t.label)}</a>`
-    },
-  }
+  // 词法来自 src/tag-syntax.ts（后端共用同一份），这里只提供依赖笔记路径集合的渲染
+  return createWikiLinkExtension((t) => {
+    const resolved = t.target ? resolveWikiTarget(t.target, notePaths) : (currentPath ?? null)
+    const headingSlug = t.heading ? slugifyHeading(t.heading) : ''
+    if (!resolved) {
+      return `<span class="wikilink is-unresolved" data-unresolved="true" title="未找到笔记: ${escapeHtml(t.target)}">${escapeHtml(t.label)}</span>`
+    }
+    const href = `/?note=${encodeURIComponent(resolved)}${headingSlug ? `#${encodeURIComponent(headingSlug)}` : ''}`
+    const headingAttr = headingSlug ? ` data-note-heading="${escapeHtml(headingSlug)}"` : ''
+    return `<a class="wikilink" href="${escapeHtml(href)}" data-note-path="${escapeHtml(resolved)}"${headingAttr}>${escapeHtml(t.label)}</a>`
+  })
 }
 
 function renderCalloutBlockquote(innerHtml: string): string | null {
@@ -366,8 +331,19 @@ export function renderMarkdown(markdown: string, opts: RenderNoteOptions): Rende
     breaks: false,
   })
   marked.use({
-    extensions: [createWikiLinkExtension(opts.notePaths, opts.currentPath)],
+    extensions: [
+      createTagExtension(),
+      createWikiLinkExtensionForNote(opts.notePaths, opts.currentPath),
+    ],
     renderer,
+    hooks: {
+      // 链接文字、强调语法内部的 `#` 不是标签。marked 多数情况下自己就不会在这些位置
+      // 产生 tag token，这里显式兜底并与后端共用同一份 stripNestedTags。
+      processAllTokens(tokens: Token[]) {
+        stripNestedTags(tokens)
+        return tokens
+      },
+    },
   })
 
   const rawHtml = marked.parse(body) as string

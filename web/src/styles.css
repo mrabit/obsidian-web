@@ -939,6 +939,43 @@ mark {
   cursor: default;
 }
 
+.markdown-body a.tag-pill,
+.fm-pill.tag-pill {
+  display: inline-block;
+  /* 属性区用 <button>：不重置就会带浏览器默认的 2px outset 立体边框与 Arial 字体 */
+  appearance: none;
+  -webkit-appearance: none;
+  border: none;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  padding: 1px 8px;
+  border-radius: 999px;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+/* .fm-val 是 flex 容器，默认 align-items:stretch 会把胶囊拉高成方块 */
+.fm-val .fm-pill.tag-pill {
+  align-self: flex-start;
+}
+
+.markdown-body a.tag-pill {
+  font-size: 0.88em;
+  padding: 1px 6px;
+  vertical-align: baseline;
+}
+
+.markdown-body a.tag-pill:hover,
+.fm-pill.tag-pill:hover {
+  background: var(--accent);
+  color: #fff;
+  text-decoration: none;
+}
+
 .markdown-body ul,
 .markdown-body ol {
   margin: 0 0 1em;
@@ -1548,7 +1585,9 @@ details.callout > summary.callout-title {
   .copy-code-btn,
   .search-group-title,
   .search-hit,
-  .quick-item {
+  .quick-item,
+  .tag-list-item,
+  .tag-note-item {
     min-height: 36px;
     touch-action: manipulation;
   }
@@ -1582,4 +1621,157 @@ details.callout > summary.callout-title {
   .sidebar {
     transition: none;
   }
+}
+
+/* ── 标签面板 ── */
+.tag-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  padding: 0 10px 12px;
+}
+
+.tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 0 10px;
+  overflow-y: auto;
+  /* 未选中标签时本元素会 flex:1 撑满侧栏；不显式对齐的话 flex-wrap 容器
+     默认 align-content/align-items: stretch 会把每行和每个胶囊纵向拉满 */
+  align-content: flex-start;
+  align-items: flex-start;
+}
+
+/* 有笔记清单时给标签列表限高并固定，避免下方清单把它压塌 */
+.tag-list:has(+ .tag-notes) {
+  max-height: 42vh;
+  flex-shrink: 0;
+}
+
+/* 没有选中标签时（未渲染 .tag-notes），让标签列表自己占满侧栏并滚动 */
+.tag-list:not(:has(+ .tag-notes)) {
+  flex: 1;
+  min-height: 0;
+}
+
+.tag-list-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  /* 超长层级标签在窄侧栏（平板 236px / 移动抽屉）里不能撑破容器 */
+  max-width: 100%;
+  min-width: 0;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tag-list-item:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.tag-list-item.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-hover);
+}
+
+.tag-list-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.tag-list-count {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.tag-list-item.is-active .tag-list-count {
+  color: var(--accent-hover);
+}
+
+.tag-notes {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  /* 与标签列表各自独立滚动，笔记再多也压不塌上面 */
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.tag-notes-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 6px;
+}
+
+.tag-notes-title {
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tag-notes-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.tag-note-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  padding: 5px 8px;
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+
+.tag-note-item:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.tag-note-item.is-active {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.tag-note-name {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tag-note-path {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tag-notes-empty,
+.tag-panel-empty {
+  padding: 8px 0;
+  font-size: 12px;
+  line-height: 1.6;
 }

@@ -20,6 +20,12 @@ export interface NotePayload {
   outline: NoteHeading[]
 }
 
+export interface TagEntryItem {
+  tag: string
+  count: number
+  paths: string[]
+}
+
 export interface SearchHitItem {
   path: string
   line?: number
@@ -147,6 +153,50 @@ export function safeDecodeHash(rawHash: string): string | undefined {
   }
 }
 
+/**
+ * 打开笔记时该把哪个 tag 写进 URL（以及回填 activeTag）：
+ * 标签面板入口沿用当前 tag，其它入口一律清空。
+ * `fromUrl` 表示这次导航来自 URL 同步（深链 / 前进后退），此时 URL 上的 tag 是用户意图，
+ * 非标签面板入口也不能丢——否则带 tag 的深链会被规范化抹掉。
+ */
+export function urlTagForNoteNavigation(
+  source: NoteNavigationSource,
+  currentUrl: string,
+  fromUrl = false,
+): string | null {
+  const current = new URL(currentUrl, 'http://localhost').searchParams.get('tag')
+  if (!current) return null
+  return source === 'tag-panel' || fromUrl ? current : null
+}
+
+export type NoteNavigationSource = 'tag-panel' | 'other'
+
+/** 构造笔记地址：`/?note=xxx`，可保留当前标签筛选 `?tag=` 与标题锚点 */
+export function buildNoteUrl(notePath: string, tag?: string | null, headingId?: string): string {
+  const params = new URLSearchParams()
+  params.set('note', notePath)
+  if (tag) params.set('tag', tag)
+  const hash = headingId ? `#${encodeURIComponent(headingId)}` : ''
+  return `/?${params.toString()}${hash}`
+}
+
+/**
+ * 构造携带标签筛选的地址：`/?tag=xxx`，可同时保留当前笔记的 `?note=` 与标题锚点 `#heading`。
+ * 保留锚点是为了不让用户在笔记里读到一半、点了个标签就丢掉落点。
+ */
+export function buildTagUrl(
+  tag: string | null,
+  notePath?: string | null,
+  headingId?: string | null,
+): string {
+  const params = new URLSearchParams()
+  if (notePath) params.set('note', notePath)
+  if (tag) params.set('tag', tag)
+  const query = params.toString()
+  const hash = headingId ? `#${encodeURIComponent(headingId)}` : ''
+  return `${query ? `/?${query}` : '/'}${hash}`
+}
+
 export async function fetchNotes(): Promise<NoteListItem[]> {
   const res = await fetch('/api/notes', { cache: 'no-store' })
   if (!res.ok) throw new Error(`加载笔记列表失败 (${res.status})`)
@@ -175,6 +225,13 @@ export async function fetchNote(path: string, etag?: string): Promise<FetchNoteR
   }
   const note = (await res.json()) as NotePayload
   return { status: 'ok', note }
+}
+
+export async function fetchTags(): Promise<TagEntryItem[]> {
+  const res = await fetch('/api/tags', { cache: 'no-store' })
+  if (!res.ok) throw new Error(`加载标签失败 (${res.status})`)
+  const data = (await res.json()) as { tags: TagEntryItem[] }
+  return data.tags
 }
 
 export async function searchVault(opts: {

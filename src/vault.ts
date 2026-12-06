@@ -58,6 +58,16 @@ export interface NoteListEntry {
   mtime: string
 }
 
+/** 内部用的带 stat 列表：ino/ctime 是廉价变更信号，仅供标签索引，不对外暴露 */
+export interface NoteListStatEntry extends NoteListEntry {
+  /** inode：原子替换（临时文件 + rename）会换 inode */
+  ino: number
+  /** ctime：任何元数据/内容改动都会刷新，且 utimesSync 改不回去，是 mtime 的兜底 */
+  ctimeMs: number
+  /** mtime 的毫秒时间戳：免去调用方对 ISO 字符串反复 Date.parse */
+  mtimeMs: number
+}
+
 export interface ReadResult {
   path: string
   etag: string
@@ -99,7 +109,7 @@ function assertExistingFile(abs: string, rel: string): void {
   if (!st.isFile()) throw new VaultError(`路径不是普通文件: ${rel}`)
 }
 
-interface ExtractedFrontmatter {
+export interface ExtractedFrontmatter {
   bom: string
   hasBlock: boolean
   yaml: string
@@ -109,7 +119,7 @@ interface ExtractedFrontmatter {
 /**
  * 提取标准 YAML frontmatter（兼容可选前导 UTF-8 BOM，严格以 `---` 换行起始，拒绝 `---js` 等可执行语言标识）。
  */
-function extractFrontmatter(content: string): ExtractedFrontmatter {
+export function extractFrontmatter(content: string): ExtractedFrontmatter {
   const bom = content.startsWith('\uFEFF') ? '\uFEFF' : ''
   const body = bom ? content.slice(1) : content
   const emptyMatch = /^---\r?\n---(?:\r?\n|$)/.exec(body)
@@ -124,7 +134,7 @@ function extractFrontmatter(content: string): ExtractedFrontmatter {
 }
 
 /** 解析 frontmatter；仅用纯 YAML 解析器（无 eval），YAML 坏掉时降级为 `{}` 不阻断读写 */
-function parseFrontmatter(content: string): Record<string, unknown> {
+export function parseFrontmatter(content: string): Record<string, unknown> {
   const { hasBlock, yaml } = extractFrontmatter(content)
   if (!hasBlock || yaml.trim() === '') return {}
   try {
@@ -338,12 +348,23 @@ export function listNotes(
   ctx: VaultCtx,
   opts: { dir?: string; glob?: string; limit?: number } = {},
 ): NoteListEntry[] {
+  return listNotesStat(ctx, opts).map(({ path, bytes, mtime }) => ({ path, bytes, mtime }))
+}
+
+/**
+ * 带 stat 元数据的笔记列表。ino/ctimeMs 只用于内部廉价变更检测（标签索引缓存），
+ * 不要直接透出到 HTTP/MCP 响应——那会把宿主机文件系统信息暴露给调用方。
+ */
+export function listNotesStat(
+  ctx: VaultCtx,
+  opts: { dir?: string; glob?: string; limit?: number } = {},
+): NoteListStatEntry[] {
   const limit = opts.limit ?? 2000
   const start = opts.dir ? resolveDir(ctx.root, opts.dir) : ctx.root
   if (!existsSync(start) || !statSync(start).isDirectory()) {
     throw new VaultError(`目录不存在或不是目录: ${opts.dir ?? '.'}`)
   }
-  const out: NoteListEntry[] = []
+  const out: NoteListStatEntry[] = []
   const walk = (absDir: string): void => {
     for (const name of readdirSync(absDir)) {
       if (out.length >= limit) return
@@ -356,7 +377,14 @@ export function listNotes(
       if (st.isDirectory()) walk(abs)
       else if (st.isFile() && name.toLowerCase().endsWith('.md')) {
         if (opts.glob && !matchesGlob(rel, opts.glob)) continue
-        out.push({ path: rel, bytes: st.size, mtime: st.mtime.toISOString() })
+        out.push({
+          path: rel,
+          bytes: st.size,
+          mtime: st.mtime.toISOString(),
+          ino: st.ino,
+          ctimeMs: st.ctimeMs,
+          mtimeMs: st.mtimeMs,
+        })
       }
     }
   }

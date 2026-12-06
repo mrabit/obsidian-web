@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, type MouseEvent, type RefObject }
 import type { NoteListItem, NotePayload } from '../api.ts'
 import type { FrontmatterHighlight } from '../searchHighlight.ts'
 import type { SyncStatus } from '../sync.ts'
+import { normalizeFrontmatterTag, splitFrontmatterTagValue } from '../../../src/tag-syntax.ts'
 
 export interface NoteViewProps {
   notes: NoteListItem[]
@@ -20,6 +21,7 @@ export interface NoteViewProps {
   onToggleTheme: () => void
   onGoHome: () => void
   onOpenNote: (path: string, headingId?: string) => void
+  onOpenTag: (tag: string) => void
 }
 
 function formatBytes(bytes: number): string {
@@ -79,15 +81,59 @@ function renderHighlightedPiece(text: string, highlight: FrontmatterHighlight | 
   )
 }
 
+/** 与后端一致：只有 tags/tag 这两个键的值算标签 */
+const FRONTMATTER_TAG_KEYS = new Set(['tags', 'tag'])
+
+/**
+ * 与后端 normalizeTag 口径一致：去掉前导 # 与尾部 /，拒绝前导 / 与纯数字。
+ * 返回空串表示这个值不是可点标签。
+ */
+/**
+ * frontmatter 值的渲染：键是 tags/tag 时，每个合法标签渲染成可点胶囊；
+ * 非法片段（被字符集校验拒绝）与普通值一样按原文显示，避免信息静默丢失。
+ */
+function renderFrontmatterValue(
+  key: string,
+  value: unknown,
+  rowHighlight: FrontmatterHighlight | null,
+  onOpenTag?: (tag: string) => void,
+): React.ReactNode[] {
+  const isTagKey = FRONTMATTER_TAG_KEYS.has(key.toLowerCase())
+  const scalar = typeof value === 'string' || typeof value === 'number'
+  // 非 string|number 标量（true / null 等）按原文显示，不能被当成标签后静默变成空行
+  if (!isTagKey || !onOpenTag || !scalar) {
+    return [renderHighlightedPiece(String(value ?? ''), rowHighlight)]
+  }
+  return splitFrontmatterTagValue(value).map((raw, i) => {
+    const tag = normalizeFrontmatterTag(raw)
+    if (!tag) return <span key={i}>{renderHighlightedPiece(raw, rowHighlight)}</span>
+    return (
+      <button
+        key={i}
+        type="button"
+        className="fm-pill tag-pill"
+        data-tag={tag}
+        title={`查看所有含 #${tag} 的笔记`}
+        onClick={() => onOpenTag(tag)}
+      >
+        {renderHighlightedPiece(raw, rowHighlight)}
+      </button>
+    )
+  })
+}
+
 export function FrontmatterPanel({
   frontmatter,
   highlight,
+  onOpenTag,
 }: {
   frontmatter: Record<string, unknown>
   highlight: FrontmatterHighlight | null
+  onOpenTag?: (tag: string) => void
 }) {
   const detailsRef = useRef<HTMLDetailsElement | null>(null)
   const entries = Object.entries(frontmatter)
+  const tagHandler = onOpenTag
 
   useEffect(() => {
     if (highlight && detailsRef.current) {
@@ -117,22 +163,44 @@ export function FrontmatterPanel({
                     v.length === 0 ? (
                       <span className="muted-meta">[]</span>
                     ) : (
-                      v.map((item, i) => {
+                      v.flatMap((item, i) => {
                         const text =
                           item !== null && typeof item === 'object'
                             ? JSON.stringify(item)
                             : String(item ?? '')
-                        return (
+                        const scalar = typeof item === 'string' || typeof item === 'number'
+                        // 数组元素本身就是一个完整标签：与后端一致，不再按逗号二次拆分
+                        const tag =
+                          scalar && FRONTMATTER_TAG_KEYS.has(k.toLowerCase()) && tagHandler
+                            ? (normalizeFrontmatterTag(text) ?? '')
+                            : ''
+                        if (tag) {
+                          return [
+                            <button
+                              key={i}
+                              type="button"
+                              className="fm-pill tag-pill"
+                              data-tag={tag}
+                              title={`查看所有含 #${tag} 的笔记`}
+                              onClick={() => tagHandler?.(tag)}
+                            >
+                              {renderHighlightedPiece(text, rowHighlight)}
+                            </button>,
+                          ]
+                        }
+                        return [
                           <span key={i} className="fm-pill">
                             {renderHighlightedPiece(text, rowHighlight)}
-                          </span>
-                        )
+                          </span>,
+                        ]
                       })
                     )
                   ) : v !== null && typeof v === 'object' ? (
                     <code>{renderHighlightedPiece(JSON.stringify(v), rowHighlight)}</code>
                   ) : (
-                    <span>{renderHighlightedPiece(String(v ?? ''), rowHighlight)}</span>
+                    renderFrontmatterValue(k, v, rowHighlight, tagHandler).map((node, i) => (
+                      <Fragment key={i}>{node}</Fragment>
+                    ))
                   )}
                 </div>
               </Fragment>
@@ -161,6 +229,7 @@ export function NoteView({
   onToggleTheme,
   onGoHome,
   onOpenNote,
+  onOpenTag,
 }: NoteViewProps) {
   const copyTimersRef = useRef(new WeakMap<HTMLButtonElement, ReturnType<typeof setTimeout>>())
 
@@ -192,6 +261,14 @@ export function NoteView({
         }, 1500)
         copyTimersRef.current.set(copyBtn, nextTimer)
       })
+      return
+    }
+
+    const tagPill = target.closest<HTMLAnchorElement>('a.tag-pill')
+    if (tagPill && tagPill.dataset.tag) {
+      if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return
+      ev.preventDefault()
+      onOpenTag(tagPill.dataset.tag)
       return
     }
 
@@ -330,6 +407,7 @@ export function NoteView({
                 <FrontmatterPanel
                   frontmatter={note.frontmatter ?? {}}
                   highlight={frontmatterHighlight}
+                  onOpenTag={onOpenTag}
                 />
                 <div
                   id="note-content"

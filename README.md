@@ -8,7 +8,8 @@ Obsidian Vault 的 **MCP Server** + 同端口内置**纯只读 Web 预览器**�
 
 ### 只读 Web 预览器
 
-- **三栏布局**：左侧文件树 + 正文/文件名搜索，中间正文 + 折叠式 Frontmatter 属性面板，右侧大纲 TOC（ScrollSpy 跟随）
+- **三栏布局**：左侧文件树 / 正文搜索 / 标签面板（全库标签 + 选中标签的笔记清单），中间正文 + 折叠式 Frontmatter 属性面板，右侧大纲 TOC（ScrollSpy 跟随）
+- **可点击标签**：正文 `#标签` 与 Frontmatter `tags`/`tag` 的值渲染成胶囊，点击在左栏「标签」面板列出含该标签（按 Obsidian 语义同时包含 `parent/child` 子标签）的笔记；地址栏 `/?tag=xxx` 可分享与刷新还原
 - **响应式三档断点**：`>1024px` 三栏；`769–1024px` 左栏收窄、右栏默认收起；`≤768px` 左右栏改为抽屉，点遮罩 / `Esc` / 打开笔记自动收起，适配 iOS 刘海与底部横条
 - **Obsidian 语法渲染**：支持 `[[双链]]`（短名/路径/别名/`#标题` 锚点/未解析标记）、Callout（含可折叠区块）、GFM 表格与任务列表、代码块语法高亮与一键复制；不支持 `$...$` 数学公式（避免运维脚本里的环境变量被渲染）；HTML 全量经 DOMPurify 消毒
 - **精准搜索与定位**：支持正文/文件名切换、区分大小写开关、`Cmd/Ctrl+K` 快速切换器；点击搜索命中项可精准定位并高亮对应行（含代码块、表格、Frontmatter 属性、折叠 Callout 自动展开）
@@ -85,6 +86,8 @@ VAULT_PATH=/path/to/your/vault SNAPSHOT_DIR=/tmp/obsidian-snapshots npm start
 | `/api/notes`                    | `GET`  | 列出 Vault 中所有笔记元数据                                              |
 | `/api/note?path=...`            | `GET`  | 读取单篇笔记内容、Frontmatter 与 ETag（支持 `If-None-Match` 返回 `304`） |
 | `/api/search?q=...`             | `GET`  | 字面量全文或路径搜索（支持 `mode=content\|path`、`caseSensitive=1`）     |
+| `/api/tags`                     | `GET`  | 全库标签倒排索引（tag、篇数、笔记路径），带盘上签名缓存                  |
+| `/api/tags?tag=...`             | `GET`  | 按标签展开笔记路径，父标签命中自身与所有 `parent/child` 子标签           |
 | `/api/events`                   | `GET`  | SSE 实时变更事件流（`ready` / `change` / `ping`）                        |
 | `/mcp`、`/mcp/`                 | `POST` | 无状态 Streamable HTTP MCP 端点（配置 `AUTH_TOKEN` 时强制 Bearer 鉴权）  |
 | `/healthz`                      | `GET`  | 免鉴权健康检查（返回状态、版本号、工具数与运行时长）                     |

@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { normalizeTagQuery } from '../../src/tag-syntax.ts'
 import {
+  buildNoteUrl,
+  buildTagUrl,
+  urlTagForNoteNavigation,
   createLatestRequestGuard,
   createNoteNavigationGate,
   fetchNote,
   fetchNotes,
+  fetchTags,
   safeDecodeHash,
   type NoteListItem,
   type NotePayload,
+  type TagEntryItem,
 } from './api.ts'
 import { NoteView } from './components/NoteView.tsx'
 import { QuickSwitcher } from './components/QuickSwitcher.tsx'
@@ -99,10 +105,9 @@ function collectAllFolderPaths(tree: TreeNode[], acc: string[] = []): string[] {
   return acc
 }
 
-function syncNoteUrl(path: string, headingId?: string): void {
-  const nextUrl = `/?note=${encodeURIComponent(path)}${
-    headingId ? `#${encodeURIComponent(headingId)}` : ''
-  }`
+function syncNoteUrl(path: string, headingId?: string, tag?: string | null): void {
+  const currentTag = tag !== undefined ? tag : new URLSearchParams(location.search).get('tag')
+  const nextUrl = buildNoteUrl(path, currentTag, headingId)
   if (location.pathname + location.search + location.hash !== nextUrl) {
     history.pushState(null, '', nextUrl)
   }
@@ -129,7 +134,13 @@ export function App() {
   // null = 跟随断点默认（平板收起）；用户手动切换后固定为显式值，跨断点不再被覆盖
   const [rightCollapsedOverride, setRightCollapsedOverride] = useState<boolean | null>(null)
   const [mobileDrawer, setMobileDrawer] = useState<'none' | 'left' | 'right'>('none')
-  const [sidebarTab, setSidebarTab] = useState<'files' | 'search'>('files')
+  const [sidebarTab, setSidebarTab] = useState<'files' | 'search' | 'tags'>('files')
+  const [tags, setTags] = useState<TagEntryItem[]>([])
+  const [tagsLoaded, setTagsLoaded] = useState(false)
+  // 是否已成功拿到过标签：用于区分「首次加载失败」与「后台刷新抖动」
+  const hasTagsRef = useRef(false)
+  const [tagsError, setTagsError] = useState<string | null>(null)
+  const [activeTag, setActiveTag] = useState<string | null>(null)
   const [searchFocusSeq, setSearchFocusSeq] = useState(0)
   const [quickOpen, setQuickOpen] = useState(false)
 
@@ -154,6 +165,7 @@ export function App() {
   const articleContentRef = useRef<HTMLDivElement | null>(null)
   const navGateRef = useRef(createNoteNavigationGate())
   const listGuardRef = useRef(createLatestRequestGuard())
+  const tagGuardRef = useRef(createLatestRequestGuard())
   const lastPathSigRef = useRef('')
   const lastListSigRef = useRef('')
   const currentPathRef = useRef<string | null>(null)
@@ -280,7 +292,12 @@ export function App() {
     updateTocActiveRef.current()
   }, [scrollAction, findHeadingInArticle])
 
-  const showHome = useCallback((pushUrl: boolean) => {
+  /**
+   * 回到首页。clearTag=true 表示用户主动回首页（点品牌按钮 / 返回最近笔记），
+   * 此时丢弃标签筛选；从 URL 同步（syncFromLocation）进来的首页不动 activeTag，
+   * 否则 `?tag=xxx` 深链刚设上的标签会被立刻清掉。
+   */
+  const showHome = useCallback((pushUrl: boolean, clearTag = true) => {
     const ticket = navGateRef.current.beginUserNavigation(null)
     navGateRef.current.markLoaded(null, ticket)
     currentPathRef.current = null
@@ -291,6 +308,7 @@ export function App() {
     setScrollAction(null)
     setViewMode('home')
     setActiveHeadingId(null)
+    if (clearTag) setActiveTag(null)
     if (readerScrollRef.current) readerScrollRef.current.scrollTop = 0
     document.title = 'Obsidian Vault Preview'
     if (pushUrl) {
@@ -311,6 +329,10 @@ export function App() {
         highlightText?: string
         fallbackQuery?: string
         caseSensitive?: boolean
+        /** 仅从标签面板的笔记清单进入时保留 URL 上的 tag */
+        preserveTag?: boolean
+        /** 本次导航来自 URL 同步（深链 / 前进后退），此时 URL 上的 tag 是用户意图 */
+        fromUrl?: boolean
       } = {},
     ) => {
       const source = opts.source ?? 'user'
@@ -351,7 +373,13 @@ export function App() {
           setActiveHeadingId(null)
           if (readerScrollRef.current) readerScrollRef.current.scrollTop = 0
           document.title = '笔记不存在 — Obsidian Vault'
-          if (opts.pushUrl) syncNoteUrl(path)
+          if (opts.pushUrl) {
+            if (!opts.preserveTag) {
+              setActiveTag(null)
+              setSidebarTab((tab) => (tab === 'tags' ? 'files' : tab))
+            }
+            syncNoteUrl(path, undefined, opts.preserveTag ? undefined : null)
+          }
           return
         }
 
@@ -410,15 +438,29 @@ export function App() {
           setScrollActiveSeq((n) => n + 1)
         }
         if (opts.pushUrl) {
-          syncNoteUrl(note.path, opts.headingId)
+          const urlTag = urlTagForNoteNavigation(
+            opts.preserveTag ? 'tag-panel' : 'other',
+            location.href,
+            opts.fromUrl,
+          )
+          // URL 与左栏筛选必须同步：清掉 URL 的 tag 时，activeTag 也要一起清
+          setActiveTag(urlTag)
+          if (!urlTag) setSidebarTab((tab) => (tab === 'tags' ? 'files' : tab))
+          syncNoteUrl(note.path, opts.headingId, opts.preserveTag ? undefined : null)
         } else {
           // 首次通过非规范 URL（如缺 .md）进入时用 replaceState 规范化地址栏
           const currentNoteParam = new URLSearchParams(location.search).get('note')
           if (currentNoteParam && currentNoteParam !== note.path) {
-            const normalizedUrl = `/?note=${encodeURIComponent(note.path)}${
-              opts.headingId ? `#${encodeURIComponent(opts.headingId)}` : location.hash
-            }`
-            history.replaceState(null, '', normalizedUrl)
+            const normalizedUrl = buildNoteUrl(
+              note.path,
+              urlTagForNoteNavigation(
+                opts.preserveTag ? 'tag-panel' : 'other',
+                location.href,
+                opts.fromUrl,
+              ),
+              opts.headingId,
+            )
+            history.replaceState(null, '', normalizedUrl + (opts.headingId ? '' : location.hash))
           }
         }
         setSyncTime(formatTime(new Date()))
@@ -431,6 +473,30 @@ export function App() {
     },
     [findHeadingInArticle],
   )
+
+  // 标签独立刷新：笔记内容（非结构性）变更也要重取，否则改 frontmatter/tags 或正文 #tag
+  // 后左栏标签面板不会更新。用独立的 guard，避免与笔记列表刷新互相作废。
+  const refreshTags = useCallback(async (): Promise<void> => {
+    const token = tagGuardRef.current.next()
+    try {
+      const nextTags = await fetchTags()
+      if (!tagGuardRef.current.isCurrent(token)) return
+      setTags(nextTags)
+      hasTagsRef.current = true
+      setTagsLoaded(true)
+      setTagsError(null)
+    } catch (err) {
+      console.error('[obsidian-preview] load tags failed:', err)
+      // 过期请求的失败不能覆盖新请求的结果
+      if (!tagGuardRef.current.isCurrent(token)) return
+      setTagsLoaded(true)
+      // 已有数据时，后台刷新的瞬时失败只记日志，不要把用户正在看的标签面板换成错误页
+      setTagsError((prev) => {
+        if (hasTagsRef.current) return null
+        return prev ?? (err instanceof Error ? err.message : '加载标签失败')
+      })
+    }
+  }, [])
 
   const refreshNotesList = useCallback(async (): Promise<{
     pathsChanged: boolean
@@ -464,7 +530,15 @@ export function App() {
   }, [])
 
   const handleBackgroundSync = useCallback(
-    async (opts: { refreshList: boolean; refreshNote: boolean; ts?: number }) => {
+    async (opts: {
+      refreshList: boolean
+      refreshNote: boolean
+      refreshTags?: boolean
+      ts?: number
+    }) => {
+      if (opts.refreshTags) {
+        void refreshTags()
+      }
       if (opts.refreshList) {
         await refreshNotesList()
       }
@@ -480,18 +554,32 @@ export function App() {
         setSyncTime(formatTime(new Date(opts.ts)))
       }
     },
-    [refreshNotesList, openNote],
+    [refreshNotesList, refreshTags, openNote],
   )
 
   const syncFromLocation = useCallback(() => {
     const params = new URLSearchParams(location.search)
     const noteParam = params.get('note')
+    const tagParam = params.get('tag')
     const headingId = safeDecodeHash(location.hash)
-    setMobileDrawer('none')
+    // 与 TagPanel / 后端同一口径：`/?tag=%23`、`/?tag=/` 这类退化值不算有标签
+    const normalizedTag = normalizeTagQuery(tagParam)
+    const hasTag = normalizedTag !== ''
+    // 移动端直接打开 /?tag=xxx（不带 note）时，结果全在左栏抽屉里，不弹出来用户什么都看不到
+    setMobileDrawer(hasTag && !noteParam && matchesMedia(MOBILE_MEDIA_QUERY) ? 'left' : 'none')
+    setActiveTag(hasTag ? normalizedTag : null)
+    if (hasTag) {
+      setSidebarTab('tags')
+      // 桌面端也要把左栏展开，否则前进/后退回到 /?tag=xxx 时结果被折叠在侧栏里看不到
+      if (!matchesMedia(MOBILE_MEDIA_QUERY)) setLeftCollapsed(false)
+    } else if (noteParam) {
+      // 后退丢掉 tag 时，别把用户留在空的「标签」tab 上
+      setSidebarTab((tab) => (tab === 'tags' ? 'files' : tab))
+    }
     if (noteParam) {
-      void openNote(noteParam, { pushUrl: false, headingId })
+      void openNote(noteParam, { pushUrl: false, headingId, fromUrl: true })
     } else {
-      showHome(false)
+      showHome(false, tagParam === null)
     }
   }, [openNote, showHome])
 
@@ -508,18 +596,22 @@ export function App() {
         void handleBackgroundSync({
           refreshList: needListRefresh,
           refreshNote: needNoteRefresh,
+          // 任何变更都可能改写 tags/#tag，标签索引一律重取（服务端有盘上签名缓存兜底）
+          refreshTags: true,
           ts: payload.ts,
         })
       },
       onReconnect: () => {
-        void handleBackgroundSync({ refreshList: true, refreshNote: true })
+        void handleBackgroundSync({ refreshList: true, refreshNote: true, refreshTags: true })
       },
       onPollTick: () => {
-        void handleBackgroundSync({ refreshList: true, refreshNote: true })
+        void handleBackgroundSync({ refreshList: true, refreshNote: true, refreshTags: true })
       },
     })
 
     let cancelled = false
+    // 标签不阻塞首屏：先并行发起，笔记列表就绪后立即打开目标笔记
+    void refreshTags()
     void refreshNotesList().then(() => {
       if (cancelled) return
       syncFromLocation()
@@ -533,7 +625,7 @@ export function App() {
       window.removeEventListener('popstate', onPopState)
       syncClient.stop()
     }
-  }, [handleBackgroundSync, refreshNotesList, syncFromLocation])
+  }, [handleBackgroundSync, refreshNotesList, refreshTags, syncFromLocation])
 
   useEffect(() => {
     if (!isMobile) setMobileDrawer('none')
@@ -589,6 +681,23 @@ export function App() {
     setExpandedFolders(empty)
   }, [])
 
+  const handleSelectTag = useCallback(
+    (tag: string | null) => {
+      setActiveTag(tag)
+      if (tag) {
+        if (isMobile) setMobileDrawer('left')
+        else setLeftCollapsed(false)
+        setSidebarTab('tags')
+      }
+      const nextUrl = buildTagUrl(tag, currentPathRef.current, activeHeadingId)
+      // 必须把 hash 一并比较，否则带锚点的地址永远「不相等」，每次点击都重复压历史
+      if (location.pathname + location.search + location.hash !== nextUrl) {
+        history.pushState(null, '', nextUrl)
+      }
+    },
+    [isMobile, activeHeadingId],
+  )
+
   const effectiveLeftCollapsed = isMobile ? mobileDrawer !== 'left' : leftCollapsed
   const defaultRightCollapsed = isTablet
   const rightCollapsed = rightCollapsedOverride ?? defaultRightCollapsed
@@ -605,6 +714,16 @@ export function App() {
         activeTab={sidebarTab}
         searchFocusSeq={searchFocusSeq}
         notes={notes}
+        tags={tags}
+        tagsLoaded={tagsLoaded}
+        tagsError={tagsError}
+        onRetryTags={() => {
+          // 立刻给用户反馈：清错误、回到加载态，再发请求
+          setTagsError(null)
+          setTagsLoaded(false)
+          void refreshTags()
+        }}
+        activeTag={activeTag}
         currentPath={currentPath}
         expandedFolders={expandedFolders}
         scrollActiveSeq={scrollActiveSeq}
@@ -615,6 +734,11 @@ export function App() {
         onOpenQuickSwitcher={() => {
           closeMobileDrawer()
           setQuickOpen(true)
+        }}
+        onSelectTag={handleSelectTag}
+        onOpenTagNote={(path) => {
+          closeMobileDrawer()
+          void openNote(path, { pushUrl: true, preserveTag: true })
         }}
         onTabChange={(tab) => {
           setSidebarTab(tab)
@@ -661,6 +785,7 @@ export function App() {
         }}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onGoHome={() => showHome(true)}
+        onOpenTag={handleSelectTag}
         onOpenNote={(path, headingId) => {
           closeMobileDrawer()
           void openNote(path, { pushUrl: true, headingId })

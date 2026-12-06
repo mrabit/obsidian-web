@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url'
 import type { VaultChangeHub } from './events.ts'
 import { VaultPathError } from './paths.ts'
 import { searchNotes } from './search.ts'
+import { buildTagIndex, expandTagPaths } from './tags.ts'
+import { normalizeTagQuery } from './tag-syntax.ts'
 import { VaultError, listNotes, readNote, type VaultCtx } from './vault.ts'
 
 export interface WebHandlerOptions {
@@ -239,6 +241,30 @@ export async function handleWebRequest(
         limit,
       })
       sendJson(res, 200, { query, mode, hits }, method === 'HEAD')
+    } catch (err) {
+      if (err instanceof VaultPathError || err instanceof VaultError) {
+        sendJson(res, 400, { error: err.message }, method === 'HEAD')
+        return true
+      }
+      throw err
+    }
+    return true
+  }
+
+  if (pathname === '/api/tags') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendMethodNotAllowed(res, 'GET, HEAD')
+      return true
+    }
+    try {
+      const tags = buildTagIndex(opts.ctx)
+      const tagParam = url.searchParams.get('tag')
+      if (tagParam !== null) {
+        const tag = normalizeTagQuery(tagParam)
+        sendJson(res, 200, { tag, paths: expandTagPaths(tags, tag) }, method === 'HEAD')
+        return true
+      }
+      sendJson(res, 200, { tags, total: tags.length }, method === 'HEAD')
     } catch (err) {
       if (err instanceof VaultPathError || err instanceof VaultError) {
         sendJson(res, 400, { error: err.message }, method === 'HEAD')
