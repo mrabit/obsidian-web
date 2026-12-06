@@ -14,6 +14,8 @@ export interface SidebarProps {
   activeTab: 'files' | 'search' | 'tags'
   searchFocusSeq: number
   notes: NoteListItem[]
+  /** 首次加载笔记列表失败的错误信息（已有数据时为 null，不显示） */
+  notesError: string | null
   tags: TagEntryItem[]
   tagsLoaded: boolean
   tagsError: string | null
@@ -26,6 +28,7 @@ export interface SidebarProps {
   onTabChange: (tab: 'files' | 'search' | 'tags') => void
   onSelectTag: (tag: string | null) => void
   onRetryTags: () => void
+  onRetryNotes: () => void
   onOpenTagNote: (path: string) => void
   onToggleFolder: (folderPath: string) => void
   onExpandAll: () => void
@@ -138,6 +141,7 @@ export function Sidebar({
   activeTab,
   searchFocusSeq,
   notes,
+  notesError,
   tags,
   tagsLoaded,
   tagsError,
@@ -150,6 +154,7 @@ export function Sidebar({
   onTabChange,
   onSelectTag,
   onRetryTags,
+  onRetryNotes,
   onOpenTagNote,
   onToggleFolder,
   onExpandAll,
@@ -325,16 +330,25 @@ export function Sidebar({
             </button>
           </div>
         </div>
-        <nav id="file-tree" ref={treeRef} className="file-tree" aria-label="笔记目录树">
-          <TreeBranch
-            nodes={tree}
-            depth={0}
-            expandedFolders={expandedFolders}
-            currentPath={currentPath}
-            onToggleFolder={onToggleFolder}
-            onOpenNote={(p) => onOpenNote(p)}
-          />
-        </nav>
+        {notesError && notes.length === 0 ? (
+          <div className="tag-panel-empty">
+            <p className="muted-meta">加载笔记列表失败：{notesError}</p>
+            <button type="button" className="text-btn" onClick={onRetryNotes}>
+              重试
+            </button>
+          </div>
+        ) : (
+          <nav id="file-tree" ref={treeRef} className="file-tree" aria-label="笔记目录树">
+            <TreeBranch
+              nodes={tree}
+              depth={0}
+              expandedFolders={expandedFolders}
+              currentPath={currentPath}
+              onToggleFolder={onToggleFolder}
+              onOpenNote={(p) => onOpenNote(p)}
+            />
+          </nav>
+        )}
       </section>
 
       <section

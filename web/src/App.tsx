@@ -6,10 +6,12 @@ import {
   urlTagForNoteNavigation,
   createLatestRequestGuard,
   createNoteNavigationGate,
+  fetchBacklinks,
   fetchNote,
   fetchNotes,
   fetchTags,
   safeDecodeHash,
+  type BacklinkItem,
   type NoteListItem,
   type NotePayload,
   type TagEntryItem,
@@ -126,6 +128,24 @@ interface PendingScrollAction {
   instant?: boolean
 }
 
+interface OpenNoteOptions {
+  source?: 'user' | 'background'
+  pushUrl?: boolean
+  preserveScroll?: boolean
+  useEtag?: boolean
+  headingId?: string
+  line?: number
+  highlightText?: string
+  fallbackQuery?: string
+  caseSensitive?: boolean
+  /** 仅从标签面板的笔记清单进入时保留 URL 上的 tag */
+  preserveTag?: boolean
+  /** 本次导航来自 URL 同步（深链 / 前进后退），此时 URL 上的 tag 是用户意图 */
+  fromUrl?: boolean
+  /** 由调用方统一刷新反链时跳过 openNote 内部二次请求 */
+  skipBacklinksRefresh?: boolean
+}
+
 export function App() {
   const isMobile = useMediaQuery(MOBILE_MEDIA_QUERY)
   const isTablet = useMediaQuery(TABLET_MEDIA_QUERY)
@@ -146,12 +166,21 @@ export function App() {
 
   const [notes, setNotes] = useState<NoteListItem[]>([])
   const [notePaths, setNotePaths] = useState<string[]>([])
+  // 首次加载失败时的错误态（已有数据后后台刷新失败只记日志，不打断浏览）
+  const [notesError, setNotesError] = useState<string | null>(null)
+  const hasNotesRef = useRef(false)
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => loadExpandedFolders())
   const [scrollActiveSeq, setScrollActiveSeq] = useState(0)
 
   const [viewMode, setViewMode] = useState<'home' | 'note' | 'deleted'>('home')
   const [currentPath, setCurrentPath] = useState<string | null>(null)
   const [notePayload, setNotePayload] = useState<NotePayload | null>(null)
+  const [noteError, setNoteError] = useState<string | null>(null)
+  const noteRetryRef = useRef<{ path: string; opts: OpenNoteOptions } | null>(null)
+  const [backlinks, setBacklinks] = useState<BacklinkItem[]>([])
+  const [backlinksError, setBacklinksError] = useState<string | null>(null)
+  // 最近一次成功拿到反链的笔记路径：用于区分首次加载失败与后台刷新抖动
+  const backlinksLoadedPathRef = useRef<string | null>(null)
   const [frontmatterHighlight, setFrontmatterHighlight] = useState<FrontmatterHighlight | null>(
     null,
   )
@@ -166,6 +195,7 @@ export function App() {
   const navGateRef = useRef(createNoteNavigationGate())
   const listGuardRef = useRef(createLatestRequestGuard())
   const tagGuardRef = useRef(createLatestRequestGuard())
+  const backlinkGuardRef = useRef(createLatestRequestGuard())
   const lastPathSigRef = useRef('')
   const lastListSigRef = useRef('')
   const currentPathRef = useRef<string | null>(null)
@@ -300,10 +330,16 @@ export function App() {
   const showHome = useCallback((pushUrl: boolean, clearTag = true) => {
     const ticket = navGateRef.current.beginUserNavigation(null)
     navGateRef.current.markLoaded(null, ticket)
+    backlinkGuardRef.current.next()
+    backlinksLoadedPathRef.current = null
     currentPathRef.current = null
     currentEtagRef.current = null
+    noteRetryRef.current = null
     setCurrentPath(null)
     setNotePayload(null)
+    setNoteError(null)
+    setBacklinks([])
+    setBacklinksError(null)
     setFrontmatterHighlight(null)
     setScrollAction(null)
     setViewMode('home')
@@ -316,25 +352,28 @@ export function App() {
     }
   }, [])
 
+  /** 反链随笔记加载与变更事件刷新；服务端有按文件缓存，后台偶发失败保留旧数据 */
+  const refreshBacklinks = useCallback(
+    async (path: string, opts: { background?: boolean } = {}): Promise<void> => {
+      const token = backlinkGuardRef.current.next()
+      try {
+        const next = await fetchBacklinks(path)
+        if (!backlinkGuardRef.current.isCurrent(token)) return
+        backlinksLoadedPathRef.current = path
+        setBacklinks(next)
+        setBacklinksError(null)
+      } catch (err) {
+        if (!backlinkGuardRef.current.isCurrent(token)) return
+        console.error('[obsidian-preview] load backlinks failed:', err)
+        if (opts.background && backlinksLoadedPathRef.current === path) return
+        setBacklinksError(err instanceof Error ? err.message : '加载反向链接失败')
+      }
+    },
+    [],
+  )
+
   const openNote = useCallback(
-    async (
-      path: string,
-      opts: {
-        source?: 'user' | 'background'
-        pushUrl?: boolean
-        preserveScroll?: boolean
-        useEtag?: boolean
-        headingId?: string
-        line?: number
-        highlightText?: string
-        fallbackQuery?: string
-        caseSensitive?: boolean
-        /** 仅从标签面板的笔记清单进入时保留 URL 上的 tag */
-        preserveTag?: boolean
-        /** 本次导航来自 URL 同步（深链 / 前进后退），此时 URL 上的 tag 是用户意图 */
-        fromUrl?: boolean
-      } = {},
-    ) => {
+    async (path: string, opts: OpenNoteOptions = {}) => {
       const source = opts.source ?? 'user'
       const ticket =
         source === 'background'
@@ -362,11 +401,17 @@ export function App() {
         }
 
         if (result.status === 'not-found') {
+          backlinkGuardRef.current.next()
+          backlinksLoadedPathRef.current = null
           currentPathRef.current = path
           currentEtagRef.current = null
+          noteRetryRef.current = null
           navGateRef.current.markLoaded(path, ticket)
           setCurrentPath(path)
           setNotePayload(null)
+          setNoteError(null)
+          setBacklinks([])
+          setBacklinksError(null)
           setFrontmatterHighlight(null)
           setScrollAction(null)
           setViewMode('deleted')
@@ -402,6 +447,20 @@ export function App() {
         setCurrentPath(note.path)
         setNotePayload(note)
         setViewMode('note')
+        // 仅用户主动打开成功时清除旧导航错误，后台刷新当前笔记不抹掉用户切别篇失败的横幅
+        if (source === 'user') {
+          setNoteError(null)
+          noteRetryRef.current = null
+        }
+        // 切换笔记时清掉上一篇的反链，避免等待期间闪现旧数据；同笔记静默刷新则保留
+        if (pathChanged) {
+          backlinksLoadedPathRef.current = null
+          setBacklinks([])
+          setBacklinksError(null)
+        }
+        if (!opts.skipBacklinksRefresh) {
+          void refreshBacklinks(note.path, { background: source === 'background' })
+        }
 
         // Frontmatter 高亮完全由 React 状态声明式驱动；非 Frontmatter 跳转或后台静默刷新时清除旧高亮
         const nextFmHighlight =
@@ -465,14 +524,24 @@ export function App() {
         }
         setSyncTime(formatTime(new Date()))
       } catch (err) {
-        if (source === 'user') {
+        if (source === 'user' && navGateRef.current.canCommit(ticket)) {
           navGateRef.current.rollbackUserNavigation(ticket)
+          // 仅当前最新导航失败时展示可重试错误态，避免晚到的过期请求污染新切开的笔记
+          noteRetryRef.current = { path, opts }
+          setNoteError(err instanceof Error ? err.message : '读取笔记失败')
         }
         console.error('[obsidian-preview] load note failed:', err)
       }
     },
-    [findHeadingInArticle],
+    [findHeadingInArticle, refreshBacklinks],
   )
+
+  /** 笔记加载失败后的重试：原样回放用户当时的导航参数（保留深链/锚点/标签筛选/高亮） */
+  const retryOpenNote = useCallback(() => {
+    const saved = noteRetryRef.current
+    setNoteError(null)
+    if (saved) void openNote(saved.path, saved.opts)
+  }, [openNote])
 
   // 标签独立刷新：笔记内容（非结构性）变更也要重取，否则改 frontmatter/tags 或正文 #tag
   // 后左栏标签面板不会更新。用独立的 guard，避免与笔记列表刷新互相作废。
@@ -512,6 +581,8 @@ export function App() {
       const nextListSig = nextNotes.map((n) => `${n.path}\0${n.bytes}\0${n.mtime}`).join('\n')
       const pathsChanged = nextPathSig !== lastPathSigRef.current
       const metaChanged = nextListSig !== lastListSigRef.current
+      hasNotesRef.current = true
+      setNotesError(null)
       if (!pathsChanged && !metaChanged) {
         return { pathsChanged: false, metaChanged: false }
       }
@@ -525,6 +596,13 @@ export function App() {
       return { pathsChanged, metaChanged }
     } catch (err) {
       console.error('[obsidian-preview] load notes list failed:', err)
+      // 过期请求的失败不能覆盖新请求的结果；已有数据时后台刷新失败也只记日志
+      if (!listGuardRef.current.isCurrent(token)) {
+        return { pathsChanged: false, metaChanged: false }
+      }
+      if (!hasNotesRef.current) {
+        setNotesError(err instanceof Error ? err.message : '加载笔记列表失败')
+      }
       return { pathsChanged: false, metaChanged: false }
     }
   }, [])
@@ -548,13 +626,21 @@ export function App() {
           source: 'background',
           preserveScroll: true,
           useEtag: true,
+          skipBacklinksRefresh: Boolean(opts.refreshTags),
         })
+      }
+      // 任何笔记的链接改动都可能影响当前笔记的反链；仅在仍停留在已加载笔记且未删除时刷一次
+      if (opts.refreshTags) {
+        const loaded = navGateRef.current.getLoadedPath()
+        if (loaded && loaded === navGateRef.current.getDesiredPath() && currentEtagRef.current) {
+          void refreshBacklinks(loaded, { background: true })
+        }
       }
       if (opts.ts !== undefined) {
         setSyncTime(formatTime(new Date(opts.ts)))
       }
     },
-    [refreshNotesList, refreshTags, openNote],
+    [refreshNotesList, refreshTags, refreshBacklinks, openNote],
   )
 
   const syncFromLocation = useCallback(() => {
@@ -714,6 +800,7 @@ export function App() {
         activeTab={sidebarTab}
         searchFocusSeq={searchFocusSeq}
         notes={notes}
+        notesError={notesError}
         tags={tags}
         tagsLoaded={tagsLoaded}
         tagsError={tagsError}
@@ -722,6 +809,10 @@ export function App() {
           setTagsError(null)
           setTagsLoaded(false)
           void refreshTags()
+        }}
+        onRetryNotes={() => {
+          setNotesError(null)
+          void refreshNotesList()
         }}
         activeTag={activeTag}
         currentPath={currentPath}
@@ -765,9 +856,25 @@ export function App() {
 
       <NoteView
         notes={notes}
+        notesError={notesError}
+        onRetryNotes={() => {
+          setNotesError(null)
+          void refreshNotesList()
+        }}
         viewMode={viewMode}
         currentPath={currentPath}
         note={notePayload}
+        noteError={noteError}
+        onRetryNote={retryOpenNote}
+        backlinks={backlinks}
+        backlinksError={backlinksError}
+        onRetryBacklinks={() => {
+          const path = currentPathRef.current
+          if (path) {
+            setBacklinksError(null)
+            void refreshBacklinks(path)
+          }
+        }}
         renderedHtml={rendered.html}
         frontmatterHighlight={frontmatterHighlight}
         syncStatus={syncStatus}

@@ -1,14 +1,24 @@
 import { Fragment, useEffect, useMemo, useRef, type MouseEvent, type RefObject } from 'react'
-import type { NoteListItem, NotePayload } from '../api.ts'
+import type { BacklinkItem, NoteListItem, NotePayload } from '../api.ts'
+import { slugifyHeading } from '../markdown.ts'
 import type { FrontmatterHighlight } from '../searchHighlight.ts'
 import type { SyncStatus } from '../sync.ts'
 import { normalizeFrontmatterTag, splitFrontmatterTagValue } from '../../../src/tag-syntax.ts'
 
 export interface NoteViewProps {
   notes: NoteListItem[]
+  /** 首次加载笔记列表失败的错误信息（已有数据时为 null） */
+  notesError: string | null
+  onRetryNotes: () => void
   viewMode: 'home' | 'note' | 'deleted'
   currentPath: string | null
   note: NotePayload | null
+  /** 用户主动打开笔记但加载失败：显示可重试横幅，正文保留回滚前的旧笔记 */
+  noteError: string | null
+  onRetryNote: () => void
+  backlinks: BacklinkItem[]
+  backlinksError: string | null
+  onRetryBacklinks: () => void
   renderedHtml: string
   frontmatterHighlight: FrontmatterHighlight | null
   syncStatus: SyncStatus
@@ -27,6 +37,37 @@ export interface NoteViewProps {
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   return `${(bytes / 1024).toFixed(1)} KB`
+}
+
+function noteName(path: string): string {
+  return path.slice(path.lastIndexOf('/') + 1).replace(/\.md$/i, '')
+}
+
+const BACKLINK_KIND_LABEL: Record<BacklinkItem['kind'], string> = {
+  wikilink: '双链',
+  embed: '嵌入',
+  'md-link': '链接',
+}
+
+/** 安全解码锚点文本，非法百分号序列原样返回 */
+function safeDecodeFragment(raw: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+/** 按 id 精确查找正文内元素（与 App 的 findHeadingInArticle 同一口径） */
+function findElementById(container: HTMLElement, id: string): HTMLElement | null {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    const found = container.querySelector(`[id="${CSS.escape(id)}"]`)
+    return found instanceof HTMLElement ? found : null
+  }
+  for (const el of container.querySelectorAll('[id]')) {
+    if (el instanceof HTMLElement && el.id === id) return el
+  }
+  return null
 }
 
 function formatMtime(iso: string): string {
@@ -214,9 +255,16 @@ export function FrontmatterPanel({
 
 export function NoteView({
   notes,
+  notesError,
+  onRetryNotes,
   viewMode,
   currentPath,
   note,
+  noteError,
+  onRetryNote,
+  backlinks,
+  backlinksError,
+  onRetryBacklinks,
   renderedHtml,
   frontmatterHighlight,
   syncStatus,
@@ -277,6 +325,22 @@ export function NoteView({
       if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return
       ev.preventDefault()
       onOpenNote(wiki.dataset.notePath, wiki.dataset.noteHeading || undefined)
+      return
+    }
+
+    // 本页 `#锚点` 链接：标题 id 是 slug 化的，浏览器按原文找不到；先按原 id 再按 slug 兜底
+    const frag = target.closest<HTMLAnchorElement>('a[href^="#"]')
+    if (frag && !frag.classList.contains('wikilink')) {
+      if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return
+      const id = (frag.getAttribute('href') ?? '').slice(1)
+      if (!id) return
+      ev.preventDefault()
+      const container = articleContentRef.current
+      if (!container) return
+      const el =
+        findElementById(container, id) ??
+        findElementById(container, slugifyHeading(safeDecodeFragment(id)))
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' })
     }
   }
 
@@ -353,32 +417,51 @@ export function NoteView({
 
       <main id="reader-scroll" ref={readerScrollRef} className="reader-scroll" onScroll={onScroll}>
         <div id="reader-inner" className="reader-inner">
+          {noteError ? (
+            <div className="load-error-banner" role="alert">
+              <p>读取笔记失败：{noteError}</p>
+              <button type="button" className="text-btn" onClick={onRetryNote}>
+                重试
+              </button>
+            </div>
+          ) : null}
           <div id="empty-state" className={`empty-state${viewMode === 'home' ? '' : ' is-hidden'}`}>
             <h2>Obsidian Vault 只读预览</h2>
-            <p className="empty-subtitle">
-              共 {notes.length} 篇笔记，Agent 修改时打开的页面会自动实时更新。
-            </p>
-            {recentNotes.length > 0 ? (
-              <div className="recent-grid">
-                {recentNotes.map((n) => {
-                  const name = n.path.slice(n.path.lastIndexOf('/') + 1).replace(/\.md$/i, '')
-                  return (
-                    <button
-                      key={n.path}
-                      type="button"
-                      className="recent-card"
-                      data-open-note={n.path}
-                      onClick={() => onOpenNote(n.path)}
-                    >
-                      <span className="recent-card-title">{name}</span>
-                      <span className="recent-card-path">{n.path}</span>
-                      <span className="recent-card-time">更新于 {formatMtime(n.mtime)}</span>
-                    </button>
-                  )
-                })}
+            {notesError && notes.length === 0 ? (
+              <div className="load-error-banner" role="alert">
+                <p>加载笔记列表失败：{notesError}</p>
+                <button type="button" className="text-btn" onClick={onRetryNotes}>
+                  重试
+                </button>
               </div>
             ) : (
-              <p className="empty-subtitle">当前 Vault 暂无笔记。</p>
+              <>
+                <p className="empty-subtitle">
+                  共 {notes.length} 篇笔记，Agent 修改时打开的页面会自动实时更新。
+                </p>
+                {recentNotes.length > 0 ? (
+                  <div className="recent-grid">
+                    {recentNotes.map((n) => {
+                      const name = n.path.slice(n.path.lastIndexOf('/') + 1).replace(/\.md$/i, '')
+                      return (
+                        <button
+                          key={n.path}
+                          type="button"
+                          className="recent-card"
+                          data-open-note={n.path}
+                          onClick={() => onOpenNote(n.path)}
+                        >
+                          <span className="recent-card-title">{name}</span>
+                          <span className="recent-card-path">{n.path}</span>
+                          <span className="recent-card-time">更新于 {formatMtime(n.mtime)}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                ) : (
+                  <p className="empty-subtitle">当前 Vault 暂无笔记。</p>
+                )}
+              </>
             )}
             <div className="shortcuts-hint">
               <span>
@@ -416,6 +499,43 @@ export function NoteView({
                   onClick={handleContentClick}
                   dangerouslySetInnerHTML={{ __html: renderedHtml }}
                 />
+                {backlinksError ? (
+                  <div className="backlinks-panel backlinks-error" role="status">
+                    <p className="muted-meta">反向链接加载失败：{backlinksError}</p>
+                    <button type="button" className="text-btn" onClick={onRetryBacklinks}>
+                      重试
+                    </button>
+                  </div>
+                ) : (
+                  (() => {
+                    // Web 阅读面板只展示来自其它笔记的引用；后端 MCP 工具保留自引用用于移动/重命名影响面评估
+                    const noteLower = note.path.toLowerCase()
+                    const visibleBacklinks = backlinks.filter(
+                      (b) => b.path.toLowerCase() !== noteLower,
+                    )
+                    if (visibleBacklinks.length === 0) return null
+                    return (
+                      <section className="backlinks-panel" aria-label="反向链接">
+                        <h2 className="backlinks-title">反向链接（{visibleBacklinks.length}）</h2>
+                        <div className="backlinks-list">
+                          {visibleBacklinks.map((b) => (
+                            <button
+                              key={`${b.kind}:${b.path}`}
+                              type="button"
+                              className="backlink-item"
+                              title={b.path}
+                              onClick={() => onOpenNote(b.path)}
+                            >
+                              <span className="backlink-kind">{BACKLINK_KIND_LABEL[b.kind]}</span>
+                              <span className="backlink-name">{noteName(b.path)}</span>
+                              <span className="backlink-path">{b.path}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </section>
+                    )
+                  })()
+                )}
               </>
             ) : null}
           </article>

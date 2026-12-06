@@ -284,3 +284,160 @@ test('renderMarkdown 保留标签原文本的尾随斜杠（不静默吞掉用�
   assert.match(html, /data-tag="ops"/)
   assert.match(html, />#ops\/</, '尾随 / 应原样保留在渲染文本里')
 })
+
+test('renderMarkdown 把站内 markdown 相对链接转成站内导航，解析不到的 .md 标未解析', () => {
+  const notePaths = ['dir/a.md', 'dir/b.md', 'other/c.md']
+  const md = [
+    '同目录 [B 笔记](b.md)，带锚点 [跳章](b.md#第二章)',
+    '根相对 [C](/other/c.md) 与裸名 [C2](c.md)',
+    '带 scheme 的 [外链](https://example.com/dir/b.md) 不动',
+    '解析不到的 [D](missing.md)',
+    '非 md 附件 [图](images/a.png) 保持原样',
+  ].join('\n')
+
+  const { html } = renderMarkdown(md, {
+    notePaths,
+    currentPath: 'dir/a.md',
+    sanitize: testSanitize,
+  })
+  assert.match(html, /class="wikilink md-link"[^>]*data-note-path="dir\/b\.md"[^>]*>B 笔记<\/a>/)
+  assert.match(html, /data-note-path="dir\/b\.md"[^>]*data-note-heading="第二章"[^>]*>跳章/)
+  assert.match(html, /data-note-path="other\/c\.md"[^>]*>C<\/a>/)
+  assert.match(html, /data-note-path="other\/c\.md"[^>]*>C2<\/a>/)
+  // 站外 md 链接保持 target=_blank 外链，不当成站内导航
+  assert.match(html, /href="https:\/\/example\.com\/dir\/b\.md"[^>]*target="_blank"/)
+  assert.match(html, /class="wikilink is-unresolved"[^>]*title="[^"]*missing\.md"[^>]*>D<\/span>/)
+  // 非 md 相对链接不被改写
+  assert.match(html, /href="images\/a\.png"/)
+})
+
+test('renderMarkdown 把 vault 内相对图片改走 /api/asset，站外与 data: 图不受影响', () => {
+  const md = [
+    '![本地](images/a.png "说明")',
+    '![根相对](/assets/b.jpg)',
+    '![站外](https://cdn.example.com/c.png)',
+    '![data](data:image/png;base64,AAAA)',
+  ].join('\n')
+
+  const { html } = renderMarkdown(md, {
+    notePaths: [],
+    currentPath: 'n.md',
+    sanitize: testSanitize,
+  })
+  assert.match(html, /src="\/api\/asset\?path=images%2Fa\.png"[^>]*alt="本地"[^>]*title="说明"/)
+  assert.match(html, /src="\/api\/asset\?path=assets%2Fb\.jpg"/)
+  assert.match(html, /src="https:\/\/cdn\.example\.com\/c\.png"/)
+  // data: 图整张丢弃，只留 alt 文本
+  assert.doesNotMatch(html, /data:image/)
+  assert.match(html, /data<\/p>/)
+})
+
+test('renderMarkdown 支持 ![[嵌入]]：图片走 /api/asset?name=，笔记转成可点链接且不再渲染多余的 !', () => {
+  const notePaths = ['dir/a.md', '知识/架构.md', 'attachments/图示.png']
+  const md = [
+    '![[图示.png]]',
+    '![[知识/架构#设计]]',
+    '![[不存在的嵌入]]',
+    '正文 [[知识/架构]] 双链不受影响',
+  ].join('\n')
+
+  const { html } = renderMarkdown(md, {
+    notePaths,
+    currentPath: 'dir/a.md',
+    sanitize: testSanitize,
+  })
+  // 嵌入目标只有文件名：走 name 全库搜索；`!` 已被嵌入词法消费，不再残留
+  assert.match(html, /class="embed-image"[^>]*src="\/api\/asset\?name=[^"]+"[^>]*alt="图示\.png"/)
+  assert.doesNotMatch(html, /!class=/)
+  assert.doesNotMatch(html, /&gt;!\[\[/)
+  // 笔记嵌入：转成与双链同类的站内导航，带锚点
+  assert.match(
+    html,
+    /class="wikilink wiki-embed"[^>]*data-note-path="知识\/架构\.md"[^>]*data-note-heading="设计"/,
+  )
+  // 未解析嵌入：整体一个未解析标记
+  assert.match(
+    html,
+    /class="wikilink is-unresolved"[^>]*title="未找到: 不存在的嵌入">不存在的嵌入<\/span>/,
+  )
+  // 普通双链照常
+  assert.match(html, /class="wikilink"[^>]*data-note-path="知识\/架构\.md"[^>]*>知识\/架构/)
+})
+
+test('renderMarkdown 解码标准 markdown 链接/图片的百分号编码，且正确处理协议相对 URL', () => {
+  const notePaths = ['dir/3x-ui 代理配置.md']
+  const md = [
+    '[配置](3x-ui%20%E4%BB%A3%E7%90%86%E9%85%8D%E7%BD%AE.md)',
+    '![截图](images/Pasted%20image%201.png)',
+    '[外链](//example.com/a.md)',
+    '![外图](//cdn.example.com/a.png)',
+  ].join('\n')
+
+  const { html } = renderMarkdown(md, {
+    notePaths,
+    currentPath: 'dir/index.md',
+    sanitize: testSanitize,
+  })
+  assert.match(html, /class="wikilink md-link"[^>]*data-note-path="dir\/3x-ui 代理配置\.md"/)
+  // 图片路径解码后再编码一次，不应产生 %2520
+  assert.match(html, /src="\/api\/asset\?path=dir%2Fimages%2FPasted%20image%201\.png"/)
+  assert.doesNotMatch(html, /%2520/)
+  // 协议相对 URL 按外链/外图保留，不当站内路径或未找到笔记
+  assert.match(html, /href="\/\/example\.com\/a\.md"[^>]*target="_blank"/)
+  assert.match(html, /src="\/\/cdn\.example\.com\/a\.png"/)
+})
+
+test('renderMarkdown 归一化 ![[...]] 含斜杠的图片路径并拦截越界路径', () => {
+  const md = [
+    '![[/images/root.png]]',
+    '![[./local.png]]',
+    '![[../shared/pic.png]]',
+    '![[../../escape.png]]',
+  ].join('\n')
+
+  const { html } = renderMarkdown(md, {
+    notePaths: [],
+    currentPath: 'docs/note.md',
+    sanitize: testSanitize,
+  })
+  assert.match(html, /src="\/api\/asset\?path=images%2Froot\.png"/)
+  assert.match(html, /src="\/api\/asset\?path=docs%2Flocal\.png"/)
+  assert.match(html, /src="\/api\/asset\?path=shared%2Fpic\.png"/)
+  assert.match(
+    html,
+    /class="wikilink is-unresolved"[^>]*title="无效图片路径: \.\.\/\.\.\/escape\.png"/,
+  )
+})
+
+test('renderMarkdown 在 <code> 与链接内部不生成嵌套双链，保留可点击图片嵌入并拦截非 http 外图协议', () => {
+  const notePaths = ['target.md']
+  const md = [
+    '<code>[[target]]</code> 和 <code>![[target]]</code>',
+    '[外链 [[target]]](https://example.com)',
+    '[外链 ![[target]]](https://example.com)',
+    '[![[pic.png]]](https://example.com/view)',
+    '![危险图](javascript:alert(1))',
+    '![本地协议](file:///etc/passwd)',
+  ].join('\n')
+
+  const { html } = renderMarkdown(md, {
+    notePaths,
+    currentPath: 'a.md',
+    sanitize: testSanitize,
+  })
+  const dom = new JSDOM(`<div id="x">${html}</div>`)
+  assert.equal(dom.window.document.querySelectorAll('#x a a').length, 0, '不应产生嵌套 <a>')
+  assert.equal(
+    dom.window.document.querySelectorAll('#x code a.wikilink').length,
+    0,
+    '<code> 内不应渲染双链',
+  )
+  // 可点击图片嵌入允许出现在链接内
+  const linkedImg = dom.window.document.querySelector('#x a[href="https://example.com/view"] img')
+  assert.ok(linkedImg, '链接内的图片嵌入应保留为 <img>')
+  // 非 http(s)/协议相对的 scheme 外图一律降级为纯文本 alt
+  assert.doesNotMatch(html, /javascript:alert/)
+  assert.doesNotMatch(html, /file:\/\/\//)
+  assert.match(html, /危险图/)
+  assert.match(html, /本地协议/)
+})

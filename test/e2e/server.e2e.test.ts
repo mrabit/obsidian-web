@@ -139,7 +139,7 @@ test('E2E: dist/index.js 完整工作流（鉴权、建读改搜、快照还原�
     }
     assert.equal(health.status, 'ok')
     assert.equal(health.version, PKG_VERSION)
-    assert.equal(health.tools, 15)
+    assert.equal(health.tools, 17)
 
     // 2. 无 token 访问 /mcp 被 401 拒绝
     const unauth = await fetch(`${proc.baseUrl}/mcp`, {
@@ -254,11 +254,40 @@ test('E2E: dist/index.js 完整工作流（鉴权、建读改搜、快照还原�
       assert.deepEqual(hits[0].before, ['## 配置段落'])
       assert.deepEqual(hits[0].after, ['尾部行'])
 
-      // snapshots + restore -> 回滚到最初创建的内容
+      // snapshots + snapshot preview + restore -> 预览后回滚到最初创建的内容
       const snaps = parseToolJson(
         await client.callTool({ name: 'notes_snapshots', arguments: { path: notePath } }),
       ).snapshots as Array<{ id: string }>
       assert.equal(snaps.length, 2)
+
+      const snapPreview = parseToolJson(
+        await client.callTool({
+          name: 'notes_snapshots',
+          arguments: { snapshotId: firstSnapshotId },
+        }),
+      )
+      assert.equal(snapPreview.content, initialContent)
+      assert.equal(snapPreview.truncated, false)
+
+      // notes_tags + notes_backlinks 端到端冒烟
+      parseToolJson(
+        await client.callTool({
+          name: 'notes_write',
+          arguments: {
+            path: 'notes/linker.md',
+            content: '# 引用页\n\n参见 [[e2e 验证笔记]] #e2e/ops\n',
+            mode: 'create',
+          },
+        }),
+      )
+      const tagRes = parseToolJson(
+        await client.callTool({ name: 'notes_tags', arguments: { tag: 'e2e' } }),
+      )
+      assert.deepEqual(tagRes.paths, ['notes/linker.md'])
+      const blRes = parseToolJson(
+        await client.callTool({ name: 'notes_backlinks', arguments: { path: notePath } }),
+      )
+      assert.deepEqual(blRes.backlinks, [{ path: 'notes/linker.md', kind: 'wikilink' }])
 
       parseToolJson(
         await client.callTool({
@@ -358,6 +387,8 @@ test('E2E: dist/index.js 同时提供 Web 只读预览、实时 SSE 推送，并
   let proc: RunningProcess | undefined
   try {
     sb.write('notes/guide.md', '---\ntitle: 指南\n---\n# 欢迎\n\n初始正文\n')
+    sb.write('notes/ref.md', '指向 [[guide]]\n')
+    sb.write('images/pic.png', 'PNG_E2E')
 
     proc = await startDistServer({
       VAULT_PATH: sb.vault,
@@ -392,8 +423,26 @@ test('E2E: dist/index.js 同时提供 Web 只读预览、实时 SSE 推送，并
     const listRes = await fetch(`${proc.baseUrl}/api/notes`)
     assert.equal(listRes.status, 200)
     const listBody = (await listRes.json()) as { total: number; notes: Array<{ path: string }> }
-    assert.equal(listBody.total, 1)
-    assert.equal(listBody.notes[0].path, 'notes/guide.md')
+    assert.equal(listBody.total, 2)
+    assert.ok(listBody.notes.some((n) => n.path === 'notes/guide.md'))
+
+    const assetByPath = await fetch(
+      `${proc.baseUrl}/api/asset?path=${encodeURIComponent('images/pic.png')}`,
+    )
+    assert.equal(assetByPath.status, 200)
+    assert.equal(await assetByPath.text(), 'PNG_E2E')
+    const assetByName = await fetch(`${proc.baseUrl}/api/asset?name=pic.png`)
+    assert.equal(assetByName.status, 200)
+    assert.equal(await assetByName.text(), 'PNG_E2E')
+
+    const blApiRes = await fetch(
+      `${proc.baseUrl}/api/backlinks?path=${encodeURIComponent('notes/guide.md')}`,
+    )
+    assert.equal(blApiRes.status, 200)
+    const blApiBody = (await blApiRes.json()) as {
+      backlinks: Array<{ path: string; kind: string }>
+    }
+    assert.deepEqual(blApiBody.backlinks, [{ path: 'notes/ref.md', kind: 'wikilink' }])
 
     const noteUrl = `${proc.baseUrl}/api/note?path=${encodeURIComponent('notes/guide.md')}`
     const noteRes = await fetch(noteUrl)

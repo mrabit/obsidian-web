@@ -16,11 +16,25 @@ import typescript from 'highlight.js/lib/languages/typescript'
 import xml from 'highlight.js/lib/languages/xml'
 import yaml from 'highlight.js/lib/languages/yaml'
 import {
+  createNotePathIndex,
+  isExternalHref,
+  resolveNoteHref,
+  resolveVaultAssetPath,
+  resolveWikiAssetPath,
+  resolveWikiTarget,
+  type NotePathIndex,
+} from '../../src/note-links.ts'
+import {
+  EMBED_IMAGE_EXT_RE,
   createTagExtension,
+  createWikiEmbedExtension,
   createWikiLinkExtension,
   stripNestedTags,
 } from '../../src/tag-syntax.ts'
 import { Marked, type RendererObject, type Token, type TokenizerAndRendererExtension } from 'marked'
+
+// 旧导入位置兼容：resolveWikiTarget 已迁往共享的 src/note-links.ts（前后端反链口径一致）
+export { resolveWikiTarget }
 
 hljs.registerLanguage('bash', bash)
 hljs.registerLanguage('sh', bash)
@@ -162,38 +176,23 @@ export function slugifyHeading(text: string, used?: Map<string, number>): string
   return candidate
 }
 
-/** 按 Obsidian 规则解析双链目标：先精确完整路径，再大小写不敏感文件名匹配 */
-export function resolveWikiTarget(rawTarget: string, notePaths: string[]): string | null {
-  const cleaned = rawTarget.trim().replace(/\\/g, '/').replace(/^\.\//, '')
-  if (!cleaned) return null
-  const withMd = cleaned.toLowerCase().endsWith('.md') ? cleaned : `${cleaned}.md`
-  const withMdLower = withMd.toLowerCase()
+/** 附件直取地址：按 vault 相对路径 */
+function assetPathUrl(path: string): string {
+  return `/api/asset?path=${encodeURIComponent(path)}`
+}
 
-  // 1. 精确路径优先（先区分大小写，再不区分大小写）
-  for (const p of notePaths) {
-    if (p === withMd) return p
-  }
-  for (const p of notePaths) {
-    if (p.toLowerCase() === withMdLower) return p
-  }
-
-  // 2. 短名匹配（按字典序稳定消歧）
-  const targetBase = cleaned.replace(/\.md$/i, '').toLowerCase()
-  const sorted = [...notePaths].sort((a, b) => a.localeCompare(b))
-  for (const p of sorted) {
-    const fileName = p.slice(p.lastIndexOf('/') + 1).replace(/\.md$/i, '')
-    if (fileName.toLowerCase() === targetBase) return p
-  }
-  return null
+/** 附件名搜索地址：Obsidian `![[a.png]]` 不带路径时按文件名全库找 */
+function assetNameUrl(name: string): string {
+  return `/api/asset?name=${encodeURIComponent(name)}`
 }
 
 function createWikiLinkExtensionForNote(
-  notePaths: string[],
+  noteIndex: NotePathIndex,
   currentPath?: string,
 ): TokenizerAndRendererExtension {
   // 词法来自 src/tag-syntax.ts（后端共用同一份），这里只提供依赖笔记路径集合的渲染
   return createWikiLinkExtension((t) => {
-    const resolved = t.target ? resolveWikiTarget(t.target, notePaths) : (currentPath ?? null)
+    const resolved = t.target ? resolveWikiTarget(t.target, noteIndex) : (currentPath ?? null)
     const headingSlug = t.heading ? slugifyHeading(t.heading) : ''
     if (!resolved) {
       return `<span class="wikilink is-unresolved" data-unresolved="true" title="未找到笔记: ${escapeHtml(t.target)}">${escapeHtml(t.label)}</span>`
@@ -201,6 +200,35 @@ function createWikiLinkExtensionForNote(
     const href = `/?note=${encodeURIComponent(resolved)}${headingSlug ? `#${encodeURIComponent(headingSlug)}` : ''}`
     const headingAttr = headingSlug ? ` data-note-heading="${escapeHtml(headingSlug)}"` : ''
     return `<a class="wikilink" href="${escapeHtml(href)}" data-note-path="${escapeHtml(resolved)}"${headingAttr}>${escapeHtml(t.label)}</a>`
+  })
+}
+
+/** `![[...]]` 嵌入：图片类目标走 /api/asset，笔记类目标渲染成可点链接（同双链导航） */
+function createWikiEmbedExtensionForNote(
+  noteIndex: NotePathIndex,
+  currentPath?: string,
+): TokenizerAndRendererExtension {
+  return createWikiEmbedExtension((t) => {
+    const target = t.target.trim().replace(/\\/g, '/')
+    if (EMBED_IMAGE_EXT_RE.test(target)) {
+      if (!target.includes('/')) {
+        return `<img class="embed-image" src="${escapeHtml(assetNameUrl(target))}" alt="${escapeHtml(t.label)}" loading="lazy">`
+      }
+      const normalized = resolveWikiAssetPath(target, currentPath)
+      if (!normalized) {
+        return `<span class="wikilink is-unresolved" data-unresolved="true" title="无效图片路径: ${escapeHtml(target)}">${escapeHtml(t.label)}</span>`
+      }
+      return `<img class="embed-image" src="${escapeHtml(assetPathUrl(normalized))}" alt="${escapeHtml(t.label)}" loading="lazy">`
+    }
+    // `![[#标题]]` 嵌入当前笔记的章节：目标退化为当前路径
+    const resolved = target ? resolveWikiTarget(target, noteIndex) : (currentPath ?? null)
+    const headingSlug = t.heading ? slugifyHeading(t.heading) : ''
+    if (!resolved) {
+      return `<span class="wikilink is-unresolved" data-unresolved="true" title="未找到: ${escapeHtml(target || t.heading)}">${escapeHtml(t.label)}</span>`
+    }
+    const href = `/?note=${encodeURIComponent(resolved)}${headingSlug ? `#${encodeURIComponent(headingSlug)}` : ''}`
+    const headingAttr = headingSlug ? ` data-note-heading="${escapeHtml(headingSlug)}"` : ''
+    return `<a class="wikilink wiki-embed" href="${escapeHtml(href)}" data-note-path="${escapeHtml(resolved)}"${headingAttr} title="嵌入: ${escapeHtml(resolved)}">${escapeHtml(t.label)}</a>`
   })
 }
 
@@ -260,6 +288,7 @@ export function renderMarkdown(markdown: string, opts: RenderNoteOptions): Rende
   const body = stripFrontmatter(markdown)
   const headings: RenderedHeading[] = []
   const usedSlugs = new Map<string, number>()
+  const noteIndex = createNotePathIndex(opts.notePaths)
 
   const renderer: RendererObject = {
     heading({ tokens, depth }) {
@@ -320,9 +349,41 @@ export function renderMarkdown(markdown: string, opts: RenderNoteOptions): Rende
         return text
       }
       const titleAttr = title ? ` title="${escapeHtml(title)}"` : ''
-      const isExternal = /^https?:\/\//i.test(trimmedHref)
-      const extra = isExternal ? ' target="_blank" rel="noopener noreferrer"' : ''
-      return `<a href="${escapeHtml(trimmedHref)}"${titleAttr}${extra}>${text}</a>`
+      if (isExternalHref(trimmedHref) || trimmedHref.startsWith('#')) {
+        // 站外链接（含协议相对 //）原样跳转；`#锚点` 是本页导航，交给 NoteView 的点击委托兜底
+        const extra = /^(?:https?:)?\/\//i.test(trimmedHref)
+          ? ' target="_blank" rel="noopener noreferrer"'
+          : ''
+        return `<a href="${escapeHtml(trimmedHref)}"${titleAttr}${extra}>${text}</a>`
+      }
+      // 站内相对路径：解析成笔记就转成与双链同类的站内导航，不再让浏览器直接请求 404
+      const resolved = resolveNoteHref(trimmedHref, opts.currentPath, noteIndex)
+      if (resolved) {
+        const headingSlug = resolved.heading ? slugifyHeading(resolved.heading) : ''
+        const hrefUrl = `/?note=${encodeURIComponent(resolved.path)}${headingSlug ? `#${encodeURIComponent(headingSlug)}` : ''}`
+        const headingAttr = headingSlug ? ` data-note-heading="${escapeHtml(headingSlug)}"` : ''
+        return `<a class="wikilink md-link" href="${escapeHtml(hrefUrl)}" data-note-path="${escapeHtml(resolved.path)}"${headingAttr}${titleAttr}>${text}</a>`
+      }
+      // 指向 .md 却解析不到：标成未解析，避免点了白屏
+      if (/\.md$/i.test((trimmedHref.split('#')[0] ?? '').trim())) {
+        return `<span class="wikilink is-unresolved" data-unresolved="true" title="未找到笔记: ${escapeHtml(trimmedHref)}">${text}</span>`
+      }
+      // 其余相对链接（附件、裸域名）保持原样
+      return `<a href="${escapeHtml(trimmedHref)}"${titleAttr}>${text}</a>`
+    },
+    image({ href, title, text }) {
+      const trimmed = (href ?? '').trim()
+      if (!trimmed) return escapeHtml(text)
+      const titleAttr = title ? ` title="${escapeHtml(title)}"` : ''
+      // 外部图片仅放行 http(s) 与协议相对 //，拦截 data:/javascript:/vbscript:/file: 等非网页协议
+      if (/^(?:https?:)?\/\//i.test(trimmed)) {
+        return `<img src="${escapeHtml(trimmed)}" alt="${escapeHtml(text)}"${titleAttr} loading="lazy">`
+      }
+      if (isExternalHref(trimmed)) return escapeHtml(text)
+      // vault 内相对图片：改走 /api/asset，由服务端做路径守卫与白名单校验
+      const resolved = resolveVaultAssetPath(trimmed, opts.currentPath)
+      if (!resolved) return escapeHtml(text)
+      return `<img src="${escapeHtml(assetPathUrl(resolved))}" alt="${escapeHtml(text)}"${titleAttr} loading="lazy">`
     },
   }
 
@@ -333,7 +394,8 @@ export function renderMarkdown(markdown: string, opts: RenderNoteOptions): Rende
   marked.use({
     extensions: [
       createTagExtension(),
-      createWikiLinkExtensionForNote(opts.notePaths, opts.currentPath),
+      createWikiEmbedExtensionForNote(noteIndex, opts.currentPath),
+      createWikiLinkExtensionForNote(noteIndex, opts.currentPath),
     ],
     renderer,
     hooks: {

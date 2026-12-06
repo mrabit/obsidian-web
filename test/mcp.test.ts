@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { createServer } from '../src/mcp.ts'
+import { SNAPSHOT_PREVIEW_MAX_CHARS } from '../src/snapshot.ts'
 import type { VaultCtx } from '../src/vault.ts'
 import { backdateSnapshot, makeSandbox } from './helpers.ts'
 
@@ -33,6 +34,7 @@ test('工具清单不含按标题整节替换这类原语', async () => {
     const names = tools.map((t) => t.name).sort()
     assert.deepEqual(names, [
       'notes_append',
+      'notes_backlinks',
       'notes_delete',
       'notes_frontmatter_set',
       'notes_list',
@@ -45,6 +47,7 @@ test('工具清单不含按标题整节替换这类原语', async () => {
       'notes_search',
       'notes_snapshots',
       'notes_snapshots_prune',
+      'notes_tags',
       'notes_trash',
       'notes_write',
     ])
@@ -234,7 +237,15 @@ test('只读工具标 readOnlyHint', async () => {
   try {
     const { client, server } = await connect({ root: sb.vault, snapshots: sb.snapshots })
     const { tools } = await client.listTools()
-    const readOnly = ['notes_list', 'notes_read', 'notes_map', 'notes_search', 'notes_snapshots']
+    const readOnly = [
+      'notes_list',
+      'notes_read',
+      'notes_map',
+      'notes_search',
+      'notes_snapshots',
+      'notes_tags',
+      'notes_backlinks',
+    ]
     for (const name of readOnly) {
       const tool = tools.find((t) => t.name === name)!
       assert.equal(tool.annotations?.readOnlyHint, true, `${name} 应标 readOnlyHint`)
@@ -493,6 +504,117 @@ test('MCP notes_read 分段读、notes_search 忽略大小写与上下文、note
     })
     assert.notEqual(protoRes.isError, true)
     assert.match(readFileSync(sb.vault + '/a.md', 'utf8'), /__proto__: safe/)
+
+    await server.close()
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('notes_tags 列出全库标签，传 tag 按 Obsidian 语义展开子标签', async () => {
+  const sb = makeSandbox()
+  try {
+    sb.write('a.md', '---\ntags: [ops]\n---\n正文 #dev\n')
+    sb.write('b.md', '#ops/ci 流水线\n')
+    const { client, server } = await connect({ root: sb.vault, snapshots: sb.snapshots })
+
+    const all = json(await client.callTool({ name: 'notes_tags', arguments: {} }))
+    assert.equal(all.total, 3)
+    const names = (all.tags as Array<{ tag: string }>).map((t) => t.tag)
+    assert.deepEqual(names.sort(), ['dev', 'ops', 'ops/ci'])
+
+    const expanded = json(await client.callTool({ name: 'notes_tags', arguments: { tag: '#OPS' } }))
+    // 父标签命中自身与 ops/ci 子标签
+    assert.deepEqual(expanded.paths, ['a.md', 'b.md'])
+
+    // 规范化后为空（只剩 #）的查询词直接报错
+    const bad = await client.callTool({ name: 'notes_tags', arguments: { tag: '#' } })
+    assert.equal(bad.isError, true)
+    await server.close()
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('notes_backlinks 列出双链、嵌入与站内相对链接的来源', async () => {
+  const sb = makeSandbox()
+  try {
+    sb.write('target.md', 'x\n')
+    sb.write('a.md', '[[target]]\n')
+    sb.write('b.md', '![[target]] 嵌入\n')
+    sb.write('c.md', '[详](./target.md)\n')
+    sb.write('d.md', '无关 [[别的]]\n')
+    const { client, server } = await connect({ root: sb.vault, snapshots: sb.snapshots })
+
+    const r = json(
+      await client.callTool({ name: 'notes_backlinks', arguments: { path: 'target.md' } }),
+    )
+    assert.deepEqual(r.backlinks, [
+      { path: 'a.md', kind: 'wikilink' },
+      { path: 'b.md', kind: 'embed' },
+      { path: 'c.md', kind: 'md-link' },
+    ])
+    await server.close()
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('notes_snapshots 传 snapshotId 只读预览快照内容，不写盘不删历史', async () => {
+  const sb = makeSandbox()
+  try {
+    sb.write('a.md', 'v0\n')
+    const { client, server } = await connect({ root: sb.vault, snapshots: sb.snapshots })
+    const id = json(
+      await client.callTool({
+        name: 'notes_replace',
+        arguments: { path: 'a.md', oldStr: 'v0', newStr: 'v1' },
+      }),
+    ).snapshotId as string
+
+    const preview = json(
+      await client.callTool({ name: 'notes_snapshots', arguments: { snapshotId: id } }),
+    )
+    assert.equal(preview.content, 'v0\n')
+    assert.equal((preview.snapshot as { id: string }).id, id)
+    assert.equal(preview.truncated, false)
+    // 纯只读：原文件与快照都没被动
+    assert.equal(readFileSync(sb.vault + '/a.md', 'utf8'), 'v1\n')
+    assert.ok(existsSync(join(sb.snapshots, id)))
+
+    const bad = await client.callTool({
+      name: 'notes_snapshots',
+      arguments: { snapshotId: '20261126T000000-000000--nope.md' },
+    })
+    assert.equal(bad.isError, true)
+
+    // snapshotId 与 path/limit 互斥
+    const conflictPath = await client.callTool({
+      name: 'notes_snapshots',
+      arguments: { snapshotId: id, path: 'a.md' },
+    })
+    assert.equal(conflictPath.isError, true)
+    const conflictLimit = await client.callTool({
+      name: 'notes_snapshots',
+      arguments: { snapshotId: id, limit: 5 },
+    })
+    assert.equal(conflictLimit.isError, true)
+
+    // 超长快照内容按 SNAPSHOT_PREVIEW_MAX_CHARS 截断并回报总长度
+    const huge = 'x'.repeat(SNAPSHOT_PREVIEW_MAX_CHARS + 500)
+    sb.write('big.md', huge)
+    const bigId = json(
+      await client.callTool({
+        name: 'notes_replace',
+        arguments: { path: 'big.md', oldStr: 'xxxxx', newStr: 'yyyyy', all: true },
+      }),
+    ).snapshotId as string
+    const bigPreview = json(
+      await client.callTool({ name: 'notes_snapshots', arguments: { snapshotId: bigId } }),
+    )
+    assert.equal(bigPreview.truncated, true)
+    assert.equal(bigPreview.totalChars, huge.length)
+    assert.equal((bigPreview.content as string).length, SNAPSHOT_PREVIEW_MAX_CHARS)
 
     await server.close()
   } finally {

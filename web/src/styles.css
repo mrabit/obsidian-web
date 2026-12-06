@@ -1775,3 +1775,120 @@ details.callout > summary.callout-title {
   font-size: 12px;
   line-height: 1.6;
 }
+
+/* ---------- 加载失败错误态（笔记列表 / 单篇笔记 / 反向链接） ---------- */
+
+.load-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 14px 0;
+  padding: 12px 14px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.load-error-banner p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.empty-state .load-error-banner {
+  flex-direction: column;
+  text-align: center;
+}
+
+/* ---------- 反向链接面板 ---------- */
+
+.backlinks-panel {
+  margin-top: 28px;
+  padding: 14px 16px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.backlinks-title {
+  margin: 0 0 10px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.backlinks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.backlink-item {
+  appearance: none;
+  -webkit-appearance: none;
+  border: none;
+  background: none;
+  font-family: inherit;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  text-align: left;
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: var(--text-primary);
+}
+
+.backlink-item:hover {
+  background: var(--bg-hover);
+}
+
+.backlink-kind {
+  flex: none;
+  font-size: 10.5px;
+  line-height: 16px;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.backlink-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.backlink-path {
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.backlinks-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.backlinks-error p {
+  margin: 0;
+}
+
+/* ---------- 嵌入图片与站内图片 ---------- */
+
+.markdown-body img,
+.markdown-body .embed-image {
+  max-width: 100%;
+  border-radius: 8px;
+}

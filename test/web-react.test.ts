@@ -152,6 +152,13 @@ test('NoteView 点击正文里的 tag 胶囊会回调 onOpenTag，修饰键点�
         root.render(
           React.createElement(NoteView, {
             notes: [],
+            notesError: null,
+            onRetryNotes: () => {},
+            noteError: null,
+            onRetryNote: () => {},
+            backlinks: [],
+            backlinksError: null,
+            onRetryBacklinks: () => {},
             viewMode: 'note',
             currentPath: 'a.md',
             note: {
@@ -369,4 +376,193 @@ test('buildTagUrl 保留当前笔记的标题锚点，点标签不应让阅读�
   // 没有 hash 时不多出 #
   assert.equal(buildTagUrl('ops', 'a.md'), '/?note=a.md&tag=ops')
   assert.equal(buildTagUrl(null, 'a.md', 'x'), `/?note=a.md#x`)
+})
+
+test('NoteView 在首页（note=null）也展示 noteError 并可重试，且展示 notesError / backlinksError 重试入口', async () => {
+  const { NoteView } = await import('../web/src/components/NoteView.tsx')
+  await withJsdom(async (dom, createRoot) => {
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    let retriedNote = 0
+    let retriedNotes = 0
+    let retriedBacklinks = 0
+    const readerRef = React.createRef<HTMLElement>()
+    const articleRef = React.createRef<HTMLDivElement>()
+    try {
+      // 场景 1：首页 note=null 时点开笔记失败 + 列表加载失败，两个错误横幅都必须可见
+      await act(async () => {
+        root.render(
+          React.createElement(NoteView, {
+            notes: [],
+            notesError: '列表网络超时',
+            onRetryNotes: () => {
+              retriedNotes += 1
+            },
+            noteError: '服务暂不可用',
+            onRetryNote: () => {
+              retriedNote += 1
+            },
+            backlinks: [],
+            backlinksError: null,
+            onRetryBacklinks: () => {},
+            viewMode: 'home',
+            currentPath: null,
+            note: null,
+            renderedHtml: '',
+            frontmatterHighlight: null,
+            syncStatus: 'live',
+            syncTime: '',
+            readerScrollRef: readerRef,
+            articleContentRef: articleRef,
+            onScroll: () => {},
+            onToggleLeft: () => {},
+            onToggleRight: () => {},
+            onToggleTheme: () => {},
+            onGoHome: () => {},
+            onOpenNote: () => {},
+            onOpenTag: () => {},
+          } as never),
+        )
+      })
+      const alerts = [...container.querySelectorAll<HTMLElement>('.load-error-banner')]
+      assert.equal(alerts.length, 2, '首页 note=null 时 noteError 与 notesError 横幅都应可见')
+      assert.match(alerts[0].textContent ?? '', /读取笔记失败：服务暂不可用/)
+      assert.match(alerts[1].textContent ?? '', /加载笔记列表失败：列表网络超时/)
+      await act(async () => {
+        alerts[0].querySelector<HTMLButtonElement>('button')!.click()
+        alerts[1].querySelector<HTMLButtonElement>('button')!.click()
+      })
+      assert.equal(retriedNote, 1)
+      assert.equal(retriedNotes, 1)
+
+      // 场景 2：笔记正文态下 backlinksError 展示并可点击重试
+      await act(async () => {
+        root.render(
+          React.createElement(NoteView, {
+            notes: [],
+            notesError: null,
+            onRetryNotes: () => {},
+            noteError: null,
+            onRetryNote: () => {},
+            backlinks: [],
+            backlinksError: '反链接口 500',
+            onRetryBacklinks: () => {
+              retriedBacklinks += 1
+            },
+            viewMode: 'note',
+            currentPath: 'a.md',
+            note: {
+              path: 'a.md',
+              etag: 'e',
+              size: 10,
+              totalLines: 1,
+              content: 'hello',
+              frontmatter: {},
+              outline: [],
+            },
+            renderedHtml: '<p>hello</p>',
+            frontmatterHighlight: null,
+            syncStatus: 'live',
+            syncTime: '',
+            readerScrollRef: readerRef,
+            articleContentRef: articleRef,
+            onScroll: () => {},
+            onToggleLeft: () => {},
+            onToggleRight: () => {},
+            onToggleTheme: () => {},
+            onGoHome: () => {},
+            onOpenNote: () => {},
+            onOpenTag: () => {},
+          } as never),
+        )
+      })
+      const blErr = container.querySelector<HTMLElement>('.backlinks-error')
+      assert.ok(blErr, '应渲染反向链接失败提示')
+      assert.match(blErr.textContent ?? '', /反链接口 500/)
+      await act(async () => {
+        blErr.querySelector<HTMLButtonElement>('button')!.click()
+      })
+      assert.equal(retriedBacklinks, 1)
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+})
+
+test('NoteView 渲染反向链接面板支持点击打开，且正文 #锚点 支持 slug 化兜底滚动', async () => {
+  const { NoteView } = await import('../web/src/components/NoteView.tsx')
+  await withJsdom(async (dom, createRoot) => {
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    const openedNotes: string[] = []
+    const scrolledIds: string[] = []
+    const readerRef = React.createRef<HTMLElement>()
+    const articleRef = React.createRef<HTMLDivElement>()
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(NoteView, {
+            notes: [],
+            notesError: null,
+            onRetryNotes: () => {},
+            noteError: null,
+            onRetryNote: () => {},
+            backlinks: [
+              { path: 'target.md', kind: 'wikilink' },
+              { path: 'docs/ref.md', kind: 'wikilink' },
+              { path: 'other.md', kind: 'md-link' },
+            ],
+            backlinksError: null,
+            onRetryBacklinks: () => {},
+            viewMode: 'note',
+            currentPath: 'target.md',
+            note: {
+              path: 'target.md',
+              etag: 'e',
+              size: 20,
+              totalLines: 2,
+              content: '[跳到小节](#Section%20One)\n## Section One',
+              frontmatter: {},
+              outline: [],
+            },
+            renderedHtml:
+              '<p><a href="#Section%20One">跳到小节</a></p><h2 id="section-one">Section One</h2>',
+            frontmatterHighlight: null,
+            syncStatus: 'live',
+            syncTime: '',
+            readerScrollRef: readerRef,
+            articleContentRef: articleRef,
+            onScroll: () => {},
+            onToggleLeft: () => {},
+            onToggleRight: () => {},
+            onToggleTheme: () => {},
+            onGoHome: () => {},
+            onOpenNote: (p: string) => openedNotes.push(p),
+            onOpenTag: () => {},
+          } as never),
+        )
+      })
+
+      // 反向链接面板渲染并可点击打开
+      const backlinkBtns = [...container.querySelectorAll<HTMLButtonElement>('.backlink-item')]
+      assert.equal(backlinkBtns.length, 2)
+      await act(async () => {
+        backlinkBtns[0].click()
+      })
+      assert.deepEqual(openedNotes, ['docs/ref.md'])
+
+      // `#锚点` 通过 slug 化匹配到 id="section-one" 并调用 scrollIntoView
+      const heading = container.querySelector<HTMLElement>('#section-one')!
+      heading.scrollIntoView = () => {
+        scrolledIds.push(heading.id)
+      }
+      const anchor = container.querySelector<HTMLAnchorElement>('a[href="#Section%20One"]')!
+      await act(async () => {
+        anchor.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, button: 0 }))
+      })
+      assert.deepEqual(scrolledIds, ['section-one'])
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
 })

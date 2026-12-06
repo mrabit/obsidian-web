@@ -105,6 +105,23 @@ export function splitFrontmatterTagValue(value: unknown): string[] {
   return out
 }
 
+/** 解析 `[[...]]` / `![[...]]` 内部结构：目标 | 别名、目标 # 标题 */
+function splitWikiInner(inner: string): {
+  targetPart: string
+  aliasPart: string
+  target: string
+  heading: string
+  inner: string
+} {
+  const pipeIdx = inner.indexOf('|')
+  const targetPart = (pipeIdx === -1 ? inner : inner.slice(0, pipeIdx)).trim()
+  const aliasPart = pipeIdx === -1 ? '' : inner.slice(pipeIdx + 1).trim()
+  const hashIdx = targetPart.indexOf('#')
+  const target = (hashIdx === -1 ? targetPart : targetPart.slice(0, hashIdx)).trim()
+  const heading = hashIdx === -1 ? '' : targetPart.slice(hashIdx + 1).trim()
+  return { targetPart, aliasPart, target, heading, inner }
+}
+
 /**
  * 建 marked inline extension。必须返回普通对象字面量——marked 通过 `ext.name` 等字段
  * 直接识别扩展；把同类对象抽成带类型注解的导出后行为会变，所以统一走工厂函数。
@@ -147,11 +164,14 @@ export function createTagExtension(): TokenizerAndRendererExtension {
   }
 }
 
-/** 建一个挂好 tag 扩展的 marked 实例（后端扫标签用） */
+/** 建一个挂好 tag 扩展的 marked 实例（后端扫标签/反链用） */
 export function createTagMarked(): Marked {
   const marked = new Marked({ gfm: true, breaks: false })
-  // 双链的词法也要注册：`[[笔记 #tag]]` 内部不是标签，没有它后端会误索引
-  marked.use({ extensions: [createWikiLinkExtension(), createTagExtension()] })
+  // 双链与嵌入的词法都要注册：`[[笔记 #tag]]`、`![[笔记 #tag]]` 内部不是标签，
+  // 没有它后端会误索引；嵌入还让反链索引能拿到完整目标
+  marked.use({
+    extensions: [createWikiEmbedExtension(), createWikiLinkExtension(), createTagExtension()],
+  })
   return marked
 }
 
@@ -271,16 +291,13 @@ export type WikiLinkTokenizer = (src: string) => WikiLinkTokenLike | undefined
 export function tokenizeWikiLink(src: string): WikiLinkTokenLike | undefined {
   const m = /^\[\[([^\]\r\n]+)\]\]/.exec(src)
   if (!m) return undefined
-  const inner = m[1]
-  const pipeIdx = inner.indexOf('|')
-  const targetPart = (pipeIdx === -1 ? inner : inner.slice(0, pipeIdx)).trim()
-  const aliasPart = pipeIdx === -1 ? '' : inner.slice(pipeIdx + 1).trim()
-  const hashIdx = targetPart.indexOf('#')
-  const target = (hashIdx === -1 ? targetPart : targetPart.slice(0, hashIdx)).trim()
-  const heading = hashIdx === -1 ? '' : targetPart.slice(hashIdx + 1).trim()
+  const { targetPart, aliasPart, target, heading, inner } = splitWikiInner(m[1])
   const label = aliasPart || (target ? targetPart : heading || inner)
   return { type: 'wikilink', raw: m[0], target, heading, label }
 }
+
+/** 图片类扩展名：`![[a.png]]` 嵌入按附件渲染，其余嵌入目标按笔记链接处理（前后端共用口径） */
+export const EMBED_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|avif|ico|svg)$/i
 
 /** 建 wikilink inline extension；不传 render 时返回空串（后端只需要它的词法占位） */
 export function createWikiLinkExtension(render?: WikiLinkRenderer): TokenizerAndRendererExtension {
@@ -291,11 +308,67 @@ export function createWikiLinkExtension(render?: WikiLinkRenderer): TokenizerAnd
       const idx = src.indexOf('[[')
       return idx === -1 ? undefined : idx
     },
-    tokenizer(src: string) {
+    tokenizer(
+      this: { lexer?: { state?: { inLink?: boolean; inRawBlock?: boolean } } },
+      src: string,
+    ) {
+      // 行内 HTML <code>/<kbd> 或链接内部不解析双链，防止误计反链和产生嵌套 <a>
+      const state = this.lexer?.state
+      if (state?.inLink || state?.inRawBlock) return undefined
       return tokenizeWikiLink(src)
     },
     renderer(token: Token) {
       return render ? render(token as WikiLinkTokenLike) : ''
+    },
+  }
+}
+
+/** Obsidian 嵌入 `![[目标#标题|别名]]` 的共享词法。图片嵌入与笔记嵌入的渲染都在前端，
+ * 后端只需要它保证 `![[...]]` 整体是一个 token（内部不会被误判出标签，反链索引也能拿到目标）。 */
+export interface WikiEmbedTokenLike extends Tokens.Generic {
+  type: 'wikiembed'
+  raw: string
+  target: string
+  heading: string
+  label: string
+}
+
+export type WikiEmbedRenderer = (token: WikiEmbedTokenLike) => string
+
+/** 解析 `![[...]]` 的结构；label 缺省用目标部分（嵌入的展示名与双链不同，不回退到标题） */
+export function tokenizeWikiEmbed(src: string): WikiEmbedTokenLike | undefined {
+  const m = /^!\[\[([^\]\r\n]+)\]\]/.exec(src)
+  if (!m) return undefined
+  const { targetPart, aliasPart, target, heading } = splitWikiInner(m[1])
+  const label = aliasPart || targetPart
+  return { type: 'wikiembed', raw: m[0], target, heading, label }
+}
+
+/** 建 wikiembed inline extension；不传 render 时返回空串（后端词法占位） */
+export function createWikiEmbedExtension(
+  render?: WikiEmbedRenderer,
+): TokenizerAndRendererExtension {
+  return {
+    name: 'wikiembed',
+    level: 'inline',
+    start(src: string) {
+      const idx = src.indexOf('![[')
+      return idx === -1 ? undefined : idx
+    },
+    tokenizer(
+      this: { lexer?: { state?: { inLink?: boolean; inRawBlock?: boolean } } },
+      src: string,
+    ) {
+      const state = this.lexer?.state
+      if (state?.inRawBlock) return undefined
+      const token = tokenizeWikiEmbed(src)
+      if (!token) return undefined
+      // 链接内部放行可点击图片嵌入 `[![[a.png]]](https://...)`，拦截会渲染成 <a> 的笔记嵌入
+      if (state?.inLink && !EMBED_IMAGE_EXT_RE.test(token.target.trim())) return undefined
+      return token
+    },
+    renderer(token: Token) {
+      return render ? render(token as WikiEmbedTokenLike) : ''
     },
   }
 }

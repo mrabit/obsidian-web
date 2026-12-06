@@ -26,18 +26,20 @@ docker compose up -d --build  # 监听 :38472，mount 见 docker-compose.yml
 
 ```
 src/paths.ts    路径安全：拒绝绝对路径 / ../ 逃逸 / .obsidian .git .trash
-src/hash.ts     etag（内容 sha256 前 16 位）
+src/hash.ts     etag（内容 sha256 前 16 位；二进制附件用 etagOfBytes）
 src/version.ts  单一版本号来源（读 package.json）与运行时长
 src/atomic.ts   原子写入：同目录隐藏临时文件 + rename，失败不留半截文件
-src/snapshot.ts 写入前快照 + 回收站（都在 vault 之外）
+src/snapshot.ts 写入前快照 + 回收站（都在 vault 之外）；preview() 只读预览快照内容
 src/search.ts   搜索模块：优先异步 ripgrep，无 rg 时自动回退纯 JS（含 ReDoS 防护）
 src/tags.ts     标签索引：合并 frontmatter tags/tag 与正文 #tag，按文件内容哈希 + 元数据增量缓存（同步 IO），父标签按 Obsidian 语义展开子标签
-src/tag-syntax.ts  标签词法（前后端共用）：marked inline extension、边界规则、token 树遍历；单一实现避免双 parser 漂移
+src/tag-syntax.ts  标签词法（前后端共用）：marked inline extension、边界规则、token 树遍历、`[[双链]]` 与 `![[嵌入]]` 词法；单一实现避免双 parser 漂移
+src/note-links.ts  站内链接解析（前后端共用）：双链/嵌入目标解析、markdown 相对链接按笔记目录解析、token 树原始链接收集
+src/backlinks.ts   反链索引：与 tags.ts 同一套按文件增量缓存，wikilink / embed / md-link 三种来源
 src/vault.ts    纯函数式 vault 操作，所有守卫、YAML AST frontmatter 读写与可选 onChange 通知钩子
 src/trash.ts    回收站列举与还原（还原触发 onChange）
 src/events.ts   进程内 Vault 变更广播中心（VaultChangeHub）：MCP 即时推送 + 有 SSE 连接时按需轮询兜底 + 25s ping 心跳
-src/web.ts      纯只读 Web 静态服务、/api/notes、/api/note（If-None-Match 304）、/api/search、/api/tags、/api/events（SSE）
-src/mcp.ts      MCP 工具注册（15 个工具）
+src/web.ts      纯只读 Web 静态服务、/api/notes、/api/note（If-None-Match 304）、/api/search、/api/tags、/api/asset（附件白名单 + etag）、/api/backlinks、/api/events（SSE）
+src/mcp.ts      MCP 工具注册（17 个工具）
 src/http.ts     无状态 Streamable HTTP（POST /mcp + GET /healthz + 只读 Web/SSE），包装 server.close() 防 SSE 挂起
 src/config.ts   环境变量解析与启动守卫（pathsOverlap / PORT / AUTH_TOKEN）
 src/index.ts    服务入口
@@ -90,19 +92,21 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 
 ## 工具清单
 
-`notes_list` / `notes_read` / `notes_map` / `notes_search` / `notes_replace` / `notes_replace_lines` / `notes_append` / `notes_write` / `notes_frontmatter_set` / `notes_move` / `notes_delete` / `notes_snapshots` / `notes_snapshots_prune` / `notes_restore` / `notes_trash`
+`notes_list` / `notes_read` / `notes_map` / `notes_search` / `notes_tags` / `notes_backlinks` / `notes_replace` / `notes_replace_lines` / `notes_append` / `notes_write` / `notes_frontmatter_set` / `notes_move` / `notes_delete` / `notes_snapshots` / `notes_snapshots_prune` / `notes_restore` / `notes_trash`
 
 大文件先用 `notes_map` 只看标题大纲、总行数和行号（不回传全文），需要核对局部原文时用 `notes_read` 传 `startLine`/`endLine` 分段读取（返回的 `etag` 仍基于完整文件），再决定用 `notes_replace_lines` 或 `notes_replace`。
 
 `notes_search` 支持 `ignoreCase` 与 `contextLines`（0–5），在容器内优先走异步 `ripgrep`（线性时间正则、不阻塞事件循环），无 `rg` 环境下自动回退纯 JS。`notes_frontmatter_set` 使用 YAML AST 修改（保留注释与日期字面量），兼容单键 `key`/`value`、单键 `delete=true` 以及批量 `fields`/`remove`。
 
-`notes_snapshots` 是纯只读，只列举；`notes_snapshots_prune` 才删，返回里带 `pruned` 数组（被删掉的 id）。两者拆开的理由：`readOnlyHint` 是唯一的客户端确认信号且只能按工具给，混在一起就等于告诉客户端「这工具没副作用，别问」。减少快照有**两条**路径：prune（显式、可回报）和每次写入的 30 份截断（隐式、不回报）——看到某份快照消失时，先想是不是被截断了。
+按标签找笔记用 `notes_tags`（复用 `src/tags.ts` 的增量索引与 `expandTagPaths` 子标签展开），别用 `notes_search` 文本匹配——会漏 frontmatter 标签、误命中代码块里的 `#tag`。移动/删除前用 `notes_backlinks` 看引用影响面，实现走 `src/backlinks.ts`。
+
+`notes_snapshots` 是纯只读：不传参只列举；传 `snapshotId` 只读预览那份快照的内容（截断上限 `SNAPSHOT_PREVIEW_MAX_CHARS`，不写盘不消耗历史），解决「还原前看不到快照里写了什么」。`notes_snapshots_prune` 才删，返回里带 `pruned` 数组（被删掉的 id）。两者拆开的理由：`readOnlyHint` 是唯一的客户端确认信号且只能按工具给，混在一起就等于告诉客户端「这工具没副作用，别问」。减少快照有**两条**路径：prune（显式、可回报）和每次写入的 30 份截断（隐式、不回报）——看到某份快照消失时，先想是不是被截断了。
 
 ## 版本号
 
 **唯一来源是 `package.json` 的 `version`**，`src/version.ts` 读它，MCP 握手和 `/healthz` 都从这里取。不要在代码里另写字面量——有测试会校验三者一致。
 
-改动后必须升版本（semver）：行为变更 minor，修 bug patch，破坏工具签名 major。改完跑 `npm test`：两个版本一致性测试（MCP 握手、`/healthz` 各一条，都对着 `package.json` 比），加上 `test/mcp.test.ts` 里写死 15 个工具名的清单测试，会挡住漏改。
+改动后必须升版本（semver）：行为变更 minor，修 bug patch，破坏工具签名 major。改完跑 `npm test`：两个版本一致性测试（MCP 握手、`/healthz` 各一条，都对着 `package.json` 比），加上 `test/mcp.test.ts` 里写死 17 个工具名的清单测试，会挡住漏改。
 
 ## 客户端确认
 
@@ -110,7 +114,7 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 
 | kind          | 工具                                                                 | annotations             |
 | ------------- | -------------------------------------------------------------------- | ----------------------- |
-| `read`        | list / read / map / search / snapshots                               | `readOnlyHint: true`    |
+| `read`        | list / read / map / search / tags / backlinks / snapshots            | `readOnlyHint: true`    |
 | `write`       | replace / replace_lines / append / frontmatter_set / restore / trash | `readOnlyHint: false`   |
 | `destructive` | delete / move / **write（整篇覆盖）** / snapshots_prune              | `destructiveHint: true` |
 
@@ -120,13 +124,13 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 
 `AUTH_TOKEN` 存在时，所有 `/mcp` 和 `/mcp/` 请求必须带 `Authorization: Bearer <token>`（auth-scheme 大小写不敏感，按 RFC 7235），比较用 `timingSafeEqual`（定长比较，不泄漏前缀）。`/healthz` 始终免鉴权，供容器 HEALTHCHECK 用。
 
-Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/api/note`、`/api/search`、`/api/tags`、`/api/events`）**只提供只读查询、不暴露任何写入/快照/回收站能力**，暂不做独立鉴权，由外层反向代理网关负责访问控制。未知路径继续严格返回 `404`（不做 SPA fallback，笔记导航走 `/?note=...` 查询参数）。
+Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/api/note`、`/api/search`、`/api/tags`、`/api/asset`、`/api/backlinks`、`/api/events`）**只提供只读查询、不暴露任何写入/快照/回收站能力**，暂不做独立鉴权，由外层反向代理网关负责访问控制。未知路径继续严格返回 `404`（不做 SPA fallback，笔记导航走 `/?note=...` 查询参数）。`/api/asset` 只按图片扩展名白名单放行（超 32MB 拒绝、SVG 带 CSP 沙箱、`name=` 搜索跳过保留目录与符号链接），白名单外的一律 404。
 
 没设 `AUTH_TOKEN` 时服务**不做任何校验**——任何能访问 `:38472` 的机器都能读写删整个 vault。启动日志会明确打印 `(auth: NONE)` 警告。token 放在仓库根的 `.env`（已 gitignore，权限 600），由 compose 的 `AUTH_TOKEN=${AUTH_TOKEN:-}` 注入。
 
 ## Web 预览器与实时同步
 
-- **前端构建**：Vite + React + TypeScript 打包至 `dist/web/`，默认暗色并支持浅色切换；支持三栏布局（文件树+全文/文件名搜索+标签面板、正文+Frontmatter 属性、大纲 TOC ScrollSpy）、`Cmd/Ctrl+K` 快搜、`[[双链]]` 站内跳转、正文 `#标签` 与 Frontmatter `tags` 值可点击（左栏标签面板列笔记，`/?tag=xxx` 深链）、Obsidian Callout、代码块高亮与一键复制；不支持 `$...$` 数学公式解析（避免运维脚本里的环境变量被渲染）；HTML 输出全量经 DOMPurify 消毒。
+- **前端构建**：Vite + React + TypeScript 打包至 `dist/web/`，默认暗色并支持浅色切换；支持三栏布局（文件树+全文/文件名搜索+标签面板、正文+Frontmatter 属性、大纲 TOC ScrollSpy）、`Cmd/Ctrl+K` 快搜、`[[双链]]` 站内跳转、标准 Markdown 站内相对链接（`src/note-links.ts` 解析，相对当前笔记目录）、`![[嵌入]]`（图片走 `/api/asset`、笔记转链接）、`#锚点` 本页跳转（NoteView 点击委托兜底 slug 化查找）、正文 `#标签` 与 Frontmatter `tags` 值可点击（左栏标签面板列笔记，`/?tag=xxx` 深链）、正文下方反向链接面板、Obsidian Callout、代码块高亮与一键复制；笔记列表/单篇读取/标签/反链加载失败均有可见错误态与重试入口；不支持 `$...$` 数学公式解析（避免运维脚本里的环境变量被渲染）；HTML 输出全量经 DOMPurify 消毒。
 - **响应式三档断点**：`>1024px` 为原始三栏；`769–1024px` 左栏收窄至 236px、右栏默认收起（`App.tsx` 用 `rightCollapsedOverride: boolean | null`，`null` 跟随断点，用户手动切换后跨断点保持其意图）；`≤768px` 左右栏改为离屏抽屉（`position:fixed` + `translateX`，宽 `min(85vw, 300px)`），由独立的 `mobileDrawer` 状态驱动，不使用桌面 `leftCollapsed`/`rightCollapsed`；点遮罩、`Esc`、开笔记、跳大纲、`Cmd/Ctrl+K`、浏览器前进/后退都会自动收起。
 - **响应的两个坑**：移动端给 `.toc-item` 加高度只能用 `padding`，改 `display:flex` 会废掉基样式的单行省略号。安全区适配（`env(safe-area-inset-*)`）依赖 `web/index.html` 的 `viewport-fit=cover`，删掉它所有 iOS 安全区样式会静默失效；安全区只能加在贴视口边缘的 `.topbar` / `.reader-scroll` 上，**不能加在侧栏**——`border-box` 下 padding 会算进 width，右栏收起（`width:0`）时还会被撑出一条露出来。`.topbar` 在 `border-box` 下的高度用 `calc(46px + env(safe-area-inset-top))`，不能用固定 `min-height`。`#sync-label` 是 live region，移动端只能视觉隐藏（`clip-path`），`display:none` 会连读屏一起消失。
 - **实时同步双保险 + 反代降级**：MCP 写/删/移/还原成功后经 `VaultChangeHub.notify()` 毫秒级推送 `event: change`；仅在有活跃 SSE 客户端时启动 1.5s 按需轮询兜底外部改盘，无客户端零后台开销；前端检测 35s 无 `ready`/`ping`/`change` 或断连时自动降级短轮询，SSE 恢复后自动切回纯推送。
@@ -140,7 +144,7 @@ Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/ap
 {
   "status": "ok",
   "version": "1.0.0",
-  "tools": 15,
+  "tools": 17,
   "uptimeSeconds": 120
 }
 ```
@@ -168,7 +172,7 @@ Dockerfile 的 HEALTHCHECK 打这个接口，`docker ps` 的 `(healthy)` 来自�
 ## 已知约束
 
 - **标签索引是同步全库扫描**：`buildTagIndex` 在有缓存时只读文件元数据，但任一笔记内容变化会让该篇重新 `readFileSync` + `marked.lexer()`，且目录遍历本身是同步的。vault 规模在数千篇内可接受；再大要考虑改成异步 IO + 并发上限（当前是有意取舍，不是遗漏）。
-- **标签索引缓存按 vault 路径累积**：`noteCache` 以 `ctx.root` 为键，单 vault 生产部署无影响；多 workspace 的测试进程里会留残留条目，测试用 `resetTagIndexCache()` 清理。
+- **标签与反链索引缓存按 vault 路径累积**：`src/tags.ts` 与 `src/backlinks.ts` 各自的 `noteCache` 以 `ctx.root` 为键，单 vault 生产部署无影响；多 workspace 的测试进程里会留残留条目，测试分别用 `resetTagIndexCache()` 与 `resetBacklinkCache()` 清理。
 
 - **tsconfig 必须显式写 `"types": ["node"]`**：`moduleResolution: bundler` 下 TS 6 不会自动发现 `@types/node`，漏掉会报一片 `TS2591 Cannot find name 'node:crypto'`。`tsconfig.build.json` 还需显式 `noEmit: false`，否则继承测试配置后构建不产生产物；根 `tsconfig.json` 需保留 `"jsx": "react-jsx"` 供 `tsx` 跑 React 组件单测，同时排除 `web/src/main.tsx` 避免将 Vite 环境类型泄露到服务端校验中。
 - 测试用 `node --import tsx --test`：`--experimental-strip-types` 不支持参数属性等 TS 语法。
@@ -184,6 +188,7 @@ Dockerfile 的 HEALTHCHECK 打这个接口，`docker ps` 的 `(healthy)` 来自�
    ```bash
    npm run typecheck && npm run lint && npm run format:check && npm test && npm run test:e2e
    ```
-3. **文档与清单同步**：若增删工具、调整安全守卫、变更环境变量或 `annotations`，同步更新 `README.md`、`AGENTS.md` 与 `test/mcp.test.ts` 的工具清单测试。
-4. **检查提交范围**：用 `git status` 和 `git diff --staged` 核对，确认未误提交 `.env`（含 `AUTH_TOKEN`）、`.snapshots/`、`dist/` 或临时文件。
-5. **容器构建与健康验证（需发版部署时，且必须先经用户同意）**：第 1–4 步是本地校验，AI 可自行完成；**本步会重启正在运行的容器，属于对用户环境的改动，未经用户明确同意不得执行**——只做代码改动、未经用户要求部署时，到此为止，把「可以发版」的判断权交给用户。得到同意后再执行 `docker compose up -d --build`，确认 `GET http://127.0.0.1:38472/healthz` 返回的 `version` 与 `package.json` 一致、`status` 为 `ok`、`docker ps` 显示 `(healthy)`，且容器启动日志未出现意外的 `(auth: NONE)` 警告。
+3. **前端真浏览器验证（涉及 `web/` 或预览渲染/交互/样式改动时必做；纯后端改动可跳过）**：`jsdom` 单测覆盖不了真实 CSS 布局、图片实载、滚动定位与断点切换。用临时测试 vault 和空闲本地端口启动 `node dist/index.js`（不触碰运行中的容器），在真实浏览器（如 `ego-browser`）里实测本次改动涉及的渲染、交互、异常态/重试与移动端窄屏（如 375px）布局，验完关闭临时进程并清理临时目录。
+4. **文档与清单同步**：若增删工具、调整安全守卫、变更环境变量或 `annotations`，同步更新 `README.md`、`AGENTS.md` 与 `test/mcp.test.ts` 的工具清单测试。
+5. **检查提交范围**：用 `git status` 和 `git diff --staged` 核对，确认未误提交 `.env`（含 `AUTH_TOKEN`）、`.snapshots/`、`dist/` 或临时文件。
+6. **容器构建与健康验证（需发版部署时，且必须先经用户同意）**：第 1–5 步是本地校验，AI 可自行完成；**本步会重启正在运行的容器，属于对用户环境的改动，未经用户明确同意不得执行**——只做代码改动、未经用户要求部署时，到此为止，把「可以发版」的判断权交给用户。得到同意后再执行 `docker compose up -d --build`，确认 `GET http://127.0.0.1:38472/healthz` 返回的 `version` 与 `package.json` 一致、`status` 为 `ok`、`docker ps` 显示 `(healthy)`，且容器启动日志未出现意外的 `(auth: NONE)` 警告。

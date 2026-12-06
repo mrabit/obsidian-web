@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+import { findBacklinks } from './backlinks.ts'
 import {
   VALID_YAML_KEY_RE,
   VaultError,
@@ -9,6 +10,7 @@ import {
   listSnapshots,
   moveNote,
   patchFrontmatter,
+  previewSnapshot,
   pruneSnapshots,
   readNote,
   replaceInNote,
@@ -18,7 +20,10 @@ import {
   type VaultCtx,
 } from './vault.ts'
 import { MAX_CONTEXT_LINES, searchNotes } from './search.ts'
+import { resolveNotePath } from './paths.ts'
 import { listTrash, readTrash } from './trash.ts'
+import { buildTagIndex, expandTagPaths } from './tags.ts'
+import { normalizeTagQuery } from './tag-syntax.ts'
 import { VERSION } from './version.ts'
 
 const PathArg = z.string().min(1).describe('vault 内相对路径，如 技术/运维/3x-ui 代理配置盘点.md')
@@ -146,6 +151,44 @@ function toolsFor(ctx: VaultCtx): ToolEntry[] {
         limit: z.number().int().positive().max(500).optional(),
       },
       run: async (args) => ({ hits: await searchNotes(ctx, args) }),
+    }),
+    tool({
+      name: 'notes_tags',
+      kind: 'read',
+      title: '标签索引',
+      description:
+        '列出全库标签（frontmatter tags/tag 与正文 #tag 合并，含篇数与笔记路径）。' +
+        '传 tag 时改为列出含该标签的笔记，父标签按 Obsidian 语义命中所有 parent/child 子标签。' +
+        '按标签找笔记用这个，别用 notes_search 文本匹配（会漏 frontmatter 标签、误命中代码块里的 #tag）。',
+      inputSchema: {
+        tag: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('标签名（可带或不带 #）；返回该标签下的笔记路径'),
+      },
+      run: (args) => {
+        if (args.tag !== undefined) {
+          const tag = normalizeTagQuery(args.tag)
+          if (!tag) throw new VaultError('不是合法的标签名')
+          return { tag, paths: expandTagPaths(buildTagIndex(ctx), tag) }
+        }
+        const tags = buildTagIndex(ctx)
+        return { tags, total: tags.length }
+      },
+    }),
+    tool({
+      name: 'notes_backlinks',
+      kind: 'read',
+      title: '反向链接',
+      description:
+        '列出指向这篇笔记的引用来源（含自引用：[[双链]]、![[嵌入]] 与站内 markdown 相对链接）。' +
+        '移动或删除前先看这个，评估引用影响面。',
+      inputSchema: { path: PathArg },
+      run: (args) => {
+        const { rel } = resolveNotePath(ctx.root, args.path)
+        return { path: rel, backlinks: findBacklinks(ctx, rel) }
+      },
     }),
     tool({
       name: 'notes_replace',
@@ -298,12 +341,26 @@ function toolsFor(ctx: VaultCtx): ToolEntry[] {
       name: 'notes_snapshots',
       kind: 'read',
       title: '列出快照',
-      description: '列出写入前的历史快照，最新在前。可按 path 过滤到某一篇笔记。纯只读，不删东西。',
+      description:
+        '列出写入前的历史快照，最新在前。可按 path 过滤到某一篇笔记；' +
+        '传 snapshotId 则只读预览那份快照的内容（不还原、不写盘），还原前先看清里面是什么。' +
+        '纯只读，不删东西。',
       inputSchema: {
         path: PathArg.optional().describe('只看这篇笔记的快照；缺省补 .md，与其它工具一致'),
         limit: z.number().int().positive().max(500).optional(),
+        snapshotId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('只读预览这份快照的内容（与 path/limit 互斥使用）'),
       },
       run: (args) => {
+        if (args.snapshotId !== undefined) {
+          if (args.path !== undefined || args.limit !== undefined) {
+            throw new VaultError('snapshotId 与 path/limit 不能同时使用')
+          }
+          return previewSnapshot(ctx, args.snapshotId)
+        }
         const snaps = listSnapshots(ctx, args.path)
         return { snapshots: snaps.slice(0, args.limit ?? 20) }
       },

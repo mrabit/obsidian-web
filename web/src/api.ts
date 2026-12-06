@@ -26,6 +26,13 @@ export interface TagEntryItem {
   paths: string[]
 }
 
+export type NoteLinkKind = 'wikilink' | 'embed' | 'md-link'
+
+export interface BacklinkItem {
+  path: string
+  kind: NoteLinkKind
+}
+
 export interface SearchHitItem {
   path: string
   line?: number
@@ -232,6 +239,13 @@ export async function fetchTags(): Promise<TagEntryItem[]> {
   if (!res.ok) throw new Error(`加载标签失败 (${res.status})`)
   const data = (await res.json()) as { tags: TagEntryItem[] }
   return data.tags
+}
+
+export async function fetchBacklinks(path: string): Promise<BacklinkItem[]> {
+  const res = await fetch(`/api/backlinks?path=${encodeURIComponent(path)}`, { cache: 'no-store' })
+  if (!res.ok) throw new Error(`加载反向链接失败 (${res.status})`)
+  const data = (await res.json()) as { backlinks: BacklinkItem[] }
+  return data.backlinks
 }
 
 export async function searchVault(opts: {

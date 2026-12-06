@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  truncateSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -360,5 +368,147 @@ test('/api/tags?tag= 的查询词规范化：去 # 后也要去空白，且路�
     assert.equal(body.tag, 'ops', '回显的 tag 不应带残留空白')
     // localeCompare 口径：小写/大写按语言规则排，而不是 UTF-16 码点
     assert.deepEqual(body.paths, ['a.md', 'M.md', 'z.md'])
+  })
+})
+
+test('/api/asset 白名单放行图片附件，拒绝穿越、非白名单类型与参数缺失', async () => {
+  await withWebServer(async ({ url, sb }) => {
+    sb.write('images/a.png', 'PNGDATA')
+    sb.write('assets/logo.svg', '<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+    sb.write('docs/readme.txt', 'plain text')
+
+    const ok = await fetch(`${url}/api/asset?path=${encodeURIComponent('images/a.png')}`)
+    assert.equal(ok.status, 200)
+    assert.equal(ok.headers.get('content-type'), 'image/png')
+    assert.equal(ok.headers.get('cache-control'), 'no-cache')
+    assert.equal(ok.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(await ok.text(), 'PNGDATA')
+
+    // etag 协商缓存
+    const etag = ok.headers.get('etag') ?? ''
+    assert.notEqual(etag, '')
+    const cached = await fetch(`${url}/api/asset?path=${encodeURIComponent('images/a.png')}`, {
+      headers: { 'If-None-Match': etag },
+    })
+    assert.equal(cached.status, 304)
+
+    // SVG 带 CSP 沙箱：直接导航不会执行其中的脚本，且隔离到 opaque origin
+    const svg = await fetch(`${url}/api/asset?path=${encodeURIComponent('assets/logo.svg')}`)
+    assert.equal(svg.status, 200)
+    assert.match(svg.headers.get('content-security-policy') ?? '', /default-src 'none'/)
+    assert.match(svg.headers.get('content-security-policy') ?? '', /sandbox/)
+
+    // HEAD /api/asset 返回 200 且无响应体
+    const headAsset = await fetch(`${url}/api/asset?path=${encodeURIComponent('images/a.png')}`, {
+      method: 'HEAD',
+    })
+    assert.equal(headAsset.status, 200)
+    assert.equal(headAsset.headers.get('content-type'), 'image/png')
+    assert.equal(await headAsset.text(), '')
+
+    // 超大白名单图片返回 413
+    const hugePng = join(sb.vault, 'images/huge.png')
+    writeFileSync(hugePng, '')
+    truncateSync(hugePng, 33 * 1024 * 1024)
+    const tooLarge = await fetch(`${url}/api/asset?path=${encodeURIComponent('images/huge.png')}`)
+    assert.equal(tooLarge.status, 413)
+
+    // 目录软链逃出 vault 必须返回 400
+    const outsideDir = mkdtempSync(join(tmpdir(), 'obsidian-outside-asset-'))
+    try {
+      writeFileSync(join(outsideDir, 'out.png'), 'OUT')
+      symlinkSync(outsideDir, join(sb.vault, 'ext-link'))
+      const dirEscape = await fetch(
+        `${url}/api/asset?path=${encodeURIComponent('ext-link/out.png')}`,
+      )
+      assert.equal(dirEscape.status, 400)
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true })
+    }
+
+    // 非白名单扩展名按 404 处理，不暴露文件是否存在
+    const txt = await fetch(`${url}/api/asset?path=${encodeURIComponent('docs/readme.txt')}`)
+    assert.equal(txt.status, 404)
+
+    // 超大非白名单文件仍返回 404（不先返回 413 泄露存在性）
+    const hugeBin = join(sb.vault, 'docs/huge.bin')
+    writeFileSync(hugeBin, '')
+    truncateSync(hugeBin, 33 * 1024 * 1024)
+    const hugeNonImage = await fetch(`${url}/api/asset?path=${encodeURIComponent('docs/huge.bin')}`)
+    assert.equal(hugeNonImage.status, 404)
+
+    // 仓内符号链接伪装图片后缀指向非图片文件必须被拒绝
+    symlinkSync(join(sb.vault, 'docs/readme.txt'), join(sb.vault, 'images/leak.png'))
+    const leak = await fetch(`${url}/api/asset?path=${encodeURIComponent('images/leak.png')}`)
+    assert.equal(leak.status, 404)
+
+    // ?name= 非白名单扩展名直接返回 404
+    const badNameExt = await fetch(`${url}/api/asset?name=readme.txt`)
+    assert.equal(badNameExt.status, 404)
+
+    // 路径穿越与保留目录
+    const escape = await fetch(`${url}/api/asset?path=${encodeURIComponent('../x.png')}`)
+    assert.equal(escape.status, 400)
+    const reserved = await fetch(`${url}/api/asset?path=${encodeURIComponent('.git/x.png')}`)
+    assert.equal(reserved.status, 400)
+
+    // path 与 name 必须二选一
+    const both = await fetch(`${url}/api/asset?path=a.png&name=b.png`)
+    assert.equal(both.status, 400)
+    const neither = await fetch(`${url}/api/asset`)
+    assert.equal(neither.status, 400)
+  })
+})
+
+test('/api/asset?name= 按文件名全库搜索附件（大小写不敏感，跳过保留目录）', async () => {
+  await withWebServer(async ({ url, sb }) => {
+    sb.write('attachments/Photo.JPG', 'JPGDATA')
+    sb.write('.obsidian/photo.JPG', 'hidden')
+
+    const found = await fetch(`${url}/api/asset?name=photo.jpg`)
+    assert.equal(found.status, 200)
+    assert.equal(await found.text(), 'JPGDATA')
+
+    const missing = await fetch(`${url}/api/asset?name=nope.png`)
+    assert.equal(missing.status, 404)
+
+    // name 不允许带路径分隔符或空字节
+    const sneaky = await fetch(`${url}/api/asset?name=${encodeURIComponent('a/b.png')}`)
+    assert.equal(sneaky.status, 400)
+    const nulByte = await fetch(`${url}/api/asset?name=${encodeURIComponent('a\0.png')}`)
+    assert.equal(nulByte.status, 400)
+
+    // 缓存命中后原文件删除并挪到新目录，仍能自动失效缓存并找到新图
+    unlinkSync(join(sb.vault, 'attachments/Photo.JPG'))
+    sb.write('moved/Photo.JPG', 'MOVED_JPG')
+    const moved = await fetch(`${url}/api/asset?name=photo.jpg`)
+    assert.equal(moved.status, 200)
+    assert.equal(await moved.text(), 'MOVED_JPG')
+  })
+})
+
+test('/api/backlinks 返回指向该笔记的反链，path 归一化补 .md 并拒绝越界', async () => {
+  await withWebServer(async ({ url, sb }) => {
+    sb.write('target.md', 'x\n')
+    sb.write('a.md', '[[target]]\n')
+
+    const res = await fetch(`${url}/api/backlinks?path=target`)
+    assert.equal(res.status, 200)
+    const body = (await res.json()) as {
+      path: string
+      backlinks: Array<{ path: string; kind: string }>
+    }
+    assert.equal(body.path, 'target.md')
+    assert.deepEqual(body.backlinks, [{ path: 'a.md', kind: 'wikilink' }])
+
+    // HEAD /api/backlinks 返回 200 且响应体为空
+    const headRes = await fetch(`${url}/api/backlinks?path=target`, { method: 'HEAD' })
+    assert.equal(headRes.status, 200)
+    assert.equal(await headRes.text(), '')
+
+    const missing = await fetch(`${url}/api/backlinks`)
+    assert.equal(missing.status, 400)
+    const escape = await fetch(`${url}/api/backlinks?path=${encodeURIComponent('../x.md')}`)
+    assert.equal(escape.status, 400)
   })
 })

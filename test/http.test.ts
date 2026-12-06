@@ -107,7 +107,7 @@ test('/healthz 返回 JSON，含状态、版本、工具数与运行时长', asy
     const body = (await res.json()) as Record<string, unknown>
     assert.equal(body.status, 'ok')
     assert.equal(typeof body.version, 'string')
-    assert.equal(body.tools, 15)
+    assert.equal(body.tools, 17)
     assert.equal(typeof body.uptimeSeconds, 'number')
     // 免鉴权接口不回传 vault 绝对路径，避免泄漏宿主目录结构
     assert.ok(!('vault' in body))
@@ -221,7 +221,7 @@ test('配置了 AUTH_TOKEN 时，正确 token 可正常握手', async () => {
       )
       try {
         const r = await client.listTools()
-        assert.equal(r.tools.length, 15)
+        assert.equal(r.tools.length, 17)
       } finally {
         await client.close()
       }

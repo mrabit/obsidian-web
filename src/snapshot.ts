@@ -38,6 +38,9 @@ const HASH_PREFIX = '%h-'
 /** 每个文件默认保留的快照份数 */
 export const DEFAULT_KEEP_PER_NOTE = 30
 
+/** 快照内容预览的字符上限：足够看清 frontmatter 与开头判断该还原哪份，又不至于撑爆回包 */
+export const SNAPSHOT_PREVIEW_MAX_CHARS = 20_000
+
 /**
  * 写入前的快照。落在 vault 之外（避免被 Obsidian 索引、被同步工具推送）。
  */
@@ -127,6 +130,22 @@ export class SnapshotStore {
     // 与 persist 一致：写成功后才截断；keepId 保住刚还原的这份，不被自己顺手删掉
     this.trim(rec.path, rec.id)
     return rec.path
+  }
+
+  /** 只读预览快照内容（不写盘、不消耗历史），超过 maxChars 截断并标注总长度 */
+  preview(
+    id: string,
+    maxChars: number = SNAPSHOT_PREVIEW_MAX_CHARS,
+  ): { record: SnapshotRecord; content: string; truncated: boolean; totalChars: number } {
+    const rec = this.record(id)
+    const full = readFileSync(join(this.root, id), 'utf8')
+    const truncated = full.length > maxChars
+    return {
+      record: rec,
+      content: truncated ? full.slice(0, maxChars) : full,
+      truncated,
+      totalChars: full.length,
+    }
   }
 
   /** O(1) 直取单条快照记录，避免全目录扫描 */

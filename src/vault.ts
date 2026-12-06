@@ -648,3 +648,12 @@ export function restoreSnapshot(ctx: VaultCtx, id: string): { restored: string }
   ctx.onChange?.({ paths: [restored], structural: true })
   return { restored }
 }
+
+/** 只读预览某份快照的内容（还原前先看清里面是什么），不写盘、不消耗历史 */
+export function previewSnapshot(
+  ctx: VaultCtx,
+  id: string,
+): { snapshot: SnapshotRecord; content: string; truncated: boolean; totalChars: number } {
+  const { record, ...rest } = storeOf(ctx).preview(id)
+  return { snapshot: record, ...rest }
+}

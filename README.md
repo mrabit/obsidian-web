@@ -11,14 +11,16 @@ Obsidian Vault 的 **MCP Server** + 同端口内置**纯只读 Web 预览器**�
 - **三栏布局**：左侧文件树 / 正文搜索 / 标签面板（全库标签 + 选中标签的笔记清单），中间正文 + 折叠式 Frontmatter 属性面板，右侧大纲 TOC（ScrollSpy 跟随）
 - **可点击标签**：正文 `#标签` 与 Frontmatter `tags`/`tag` 的值渲染成胶囊，点击在左栏「标签」面板列出含该标签（按 Obsidian 语义同时包含 `parent/child` 子标签）的笔记；地址栏 `/?tag=xxx` 可分享与刷新还原
 - **响应式三档断点**：`>1024px` 三栏；`769–1024px` 左栏收窄、右栏默认收起；`≤768px` 左右栏改为抽屉，点遮罩 / `Esc` / 打开笔记自动收起，适配 iOS 刘海与底部横条
-- **Obsidian 语法渲染**：支持 `[[双链]]`（短名/路径/别名/`#标题` 锚点/未解析标记）、Callout（含可折叠区块）、GFM 表格与任务列表、代码块语法高亮与一键复制；不支持 `$...$` 数学公式（避免运维脚本里的环境变量被渲染）；HTML 全量经 DOMPurify 消毒
+- **Obsidian 语法渲染**：支持 `[[双链]]`（短名/路径/别名/`#标题` 锚点/未解析标记）、`![[嵌入]]`（图片按文件名全库解析、笔记转为可点链接）、标准 Markdown 站内相对链接（相对当前笔记目录解析，不再 404）、Callout（含可折叠区块）、GFM 表格与任务列表、代码块语法高亮与一键复制；不支持 `$...$` 数学公式（避免运维脚本里的环境变量被渲染）；HTML 全量经 DOMPurify 消毒
+- **Vault 附件直出**：`/api/asset` 只读端点按图片扩展名白名单提供 vault 内附件（含 `![[a.png]]` 式文件名全库搜索与 etag 协商缓存，SVG 带 CSP 沙箱），正文图片不再裂图
+- **反向链接**：正文下方列出通过双链、嵌入与站内相对链接指向当前笔记的来源，可点击跳转
 - **精准搜索与定位**：支持正文/文件名切换、区分大小写开关、`Cmd/Ctrl+K` 快速切换器；点击搜索命中项可精准定位并高亮对应行（含代码块、表格、Frontmatter 属性、折叠 Callout 自动展开）
 - **实时同步与降级**：MCP 写入/删除/移动/还原经 SSE 推送；仅在有在线客户端时按需轮询兜底外部改盘；心跳超时或断连时前端自动降级短轮询，恢复后切回纯推送
-- **主题与阅读体验**：默认暗色，支持一键切换浅色主题；原位静默刷新保留当前阅读滚动位置
+- **主题与阅读体验**：默认暗色，支持一键切换浅色主题；原位静默刷新保留当前阅读滚动位置；笔记列表、单篇读取、标签与反链的加载失败都有可见错误态与重试入口，不静默吞错
 
 ### MCP Server（安全优先）
 
-- **15 个工具覆盖日常读写与撤销**：列举、分段读取、大纲浏览、ripgrep 全文搜索、精确串替换、行号区间替换、追加、整篇写入、YAML AST frontmatter 增改删、移动、软删除、快照查询/清理/还原、回收站预览与还原
+- **17 个工具覆盖日常读写与撤销**：列举、分段读取、大纲浏览、ripgrep 全文搜索、标签索引（含子标签展开）、反向链接、精确串替换、行号区间替换、追加、整篇写入、YAML AST frontmatter 增改删、移动、软删除、快照查询/只读预览/清理/还原、回收站预览与还原
 - **多层写入守卫**：不提供按标题整节替换；精确替换要求唯一命中；所有写操作先留写前快照（存于 Vault 外）并原子落盘；覆盖已有文件强制 `etag` 乐观锁；整篇覆盖缩小超过 50% 自动拦截；删除进入回收站而非直接销毁
 
 ## 快速开始
@@ -80,17 +82,20 @@ VAULT_PATH=/path/to/your/vault SNAPSHOT_DIR=/tmp/obsidian-snapshots npm start
 
 ## 路由与接口
 
-| 路径                            | 方法   | 说明                                                                     |
-| ------------------------------- | ------ | ------------------------------------------------------------------------ |
-| `/`、`/index.html`、`/assets/*` | `GET`  | 只读 Web 预览器静态资源（笔记导航走 `/?note=<path>`）                    |
-| `/api/notes`                    | `GET`  | 列出 Vault 中所有笔记元数据                                              |
-| `/api/note?path=...`            | `GET`  | 读取单篇笔记内容、Frontmatter 与 ETag（支持 `If-None-Match` 返回 `304`） |
-| `/api/search?q=...`             | `GET`  | 字面量全文或路径搜索（支持 `mode=content\|path`、`caseSensitive=1`）     |
-| `/api/tags`                     | `GET`  | 全库标签倒排索引（tag、篇数、笔记路径），带盘上签名缓存                  |
-| `/api/tags?tag=...`             | `GET`  | 按标签展开笔记路径，父标签命中自身与所有 `parent/child` 子标签           |
-| `/api/events`                   | `GET`  | SSE 实时变更事件流（`ready` / `change` / `ping`）                        |
-| `/mcp`、`/mcp/`                 | `POST` | 无状态 Streamable HTTP MCP 端点（配置 `AUTH_TOKEN` 时强制 Bearer 鉴权）  |
-| `/healthz`                      | `GET`  | 免鉴权健康检查（返回状态、版本号、工具数与运行时长）                     |
+| 路径                            | 方法   | 说明                                                                         |
+| ------------------------------- | ------ | ---------------------------------------------------------------------------- |
+| `/`、`/index.html`、`/assets/*` | `GET`  | 只读 Web 预览器静态资源（笔记导航走 `/?note=<path>`）                        |
+| `/api/notes`                    | `GET`  | 列出 Vault 中所有笔记元数据                                                  |
+| `/api/note?path=...`            | `GET`  | 读取单篇笔记内容、Frontmatter 与 ETag（支持 `If-None-Match` 返回 `304`）     |
+| `/api/search?q=...`             | `GET`  | 字面量全文或路径搜索（支持 `mode=content\|path`、`ignoreCase=0` 区分大小写） |
+| `/api/tags`                     | `GET`  | 全库标签倒排索引（tag、篇数、笔记路径），带盘上签名缓存                      |
+| `/api/tags?tag=...`             | `GET`  | 按标签展开笔记路径，父标签命中自身与所有 `parent/child` 子标签               |
+| `/api/asset?path=...`           | `GET`  | 只读读取 vault 内附件（图片扩展名白名单 + 32MB 上限 + etag 协商缓存）        |
+| `/api/asset?name=...`           | `GET`  | 按文件名全库搜索附件（服务 `![[a.png]]` 嵌入；跳过保留目录与符号链接）       |
+| `/api/backlinks?path=...`       | `GET`  | 列出指向该笔记的反向链接（双链、嵌入与站内 markdown 相对链接）               |
+| `/api/events`                   | `GET`  | SSE 实时变更事件流（`ready` / `change` / `ping`）                            |
+| `/mcp`、`/mcp/`                 | `POST` | 无状态 Streamable HTTP MCP 端点（配置 `AUTH_TOKEN` 时强制 Bearer 鉴权）      |
+| `/healthz`                      | `GET`  | 免鉴权健康检查（返回状态、版本号、工具数与运行时长）                         |
 
 > Web 预览路由仅提供只读查询，不暴露任何写入、快照或回收站操作；对外暴露时建议配合反向代理或网关做访问控制。
 
@@ -111,13 +116,13 @@ VAULT_PATH=/path/to/your/vault SNAPSHOT_DIR=/tmp/obsidian-snapshots npm start
 }
 ```
 
-### 工具一览（15 个）
+### 工具一览（17 个）
 
-| 类型                                    | 工具                                                                                                            |
-| --------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| **只读**（`readOnlyHint: true`）        | `notes_list`、`notes_read`、`notes_map`、`notes_search`、`notes_snapshots`                                      |
-| **可回滚写入**（`readOnlyHint: false`） | `notes_replace`、`notes_replace_lines`、`notes_append`、`notes_frontmatter_set`、`notes_restore`、`notes_trash` |
-| **破坏性**（`destructiveHint: true`）   | `notes_write`、`notes_move`、`notes_delete`、`notes_snapshots_prune`                                            |
+| 类型                                    | 工具                                                                                                                                            |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| **只读**（`readOnlyHint: true`）        | `notes_list`、`notes_read`、`notes_map`、`notes_search`、`notes_tags`、`notes_backlinks`、`notes_snapshots`（传 `snapshotId` 只读预览快照内容） |
+| **可回滚写入**（`readOnlyHint: false`） | `notes_replace`、`notes_replace_lines`、`notes_append`、`notes_frontmatter_set`、`notes_restore`、`notes_trash`                                 |
+| **破坏性**（`destructiveHint: true`）   | `notes_write`、`notes_move`、`notes_delete`、`notes_snapshots_prune`                                                                            |
 
 ## 开发与校验命令
 

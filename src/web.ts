@@ -1,9 +1,19 @@
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  type Dirent,
+  type Stats,
+} from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { findBacklinks } from './backlinks.ts'
 import type { VaultChangeHub } from './events.ts'
-import { VaultPathError } from './paths.ts'
+import { etagOfBytes } from './hash.ts'
+import { isExcluded, resolveNotePath, resolveWithin, VaultPathError } from './paths.ts'
 import { searchNotes } from './search.ts'
 import { buildTagIndex, expandTagPaths } from './tags.ts'
 import { normalizeTagQuery } from './tag-syntax.ts'
@@ -110,6 +120,174 @@ function serveStaticFile(
 
 function formatSseMessage(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+}
+
+/** 附件按图片类扩展名白名单放行：预览器只嵌入图片，其他文件类型一律按不存在处理 */
+const ASSET_CONTENT_TYPES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.svg': 'image/svg+xml',
+}
+
+/** 单个附件大小上限：防止把超大文件整体读进内存 */
+const MAX_ASSET_BYTES = 32 * 1024 * 1024
+
+/** 按 vault 缓存 `文件名(小写) -> 相对路径`，避免多图笔记每次 304 协商都重复同步扫全库 */
+const ASSET_NAME_CACHE_LIMIT = 2000
+const assetNameCache = new Map<string, Map<string, string>>()
+
+function assetNameCacheOf(root: string): Map<string, string> {
+  let cache = assetNameCache.get(root)
+  if (!cache) {
+    cache = new Map()
+    assetNameCache.set(root, cache)
+  }
+  return cache
+}
+
+/** 仅供测试：清空附件名查找缓存 */
+export function resetAssetNameCache(): void {
+  assetNameCache.clear()
+}
+
+/**
+ * 附件名全库搜索：Obsidian 的 `![[a.png]]` 嵌入通常不带路径，按文件名大小写不敏感、
+ * 字典序取第一个命中。不跟随符号链接、跳过保留目录，异常目录容错跳过。
+ */
+function findAssetByName(root: string, name: string): string | null {
+  const wanted = name.trim().replace(/\\/g, '/').toLowerCase()
+  if (!wanted || wanted.includes('/') || wanted.includes('\0')) return null
+  if (!existsSync(root)) return null
+  try {
+    if (!statSync(root).isDirectory()) return null
+  } catch {
+    return null
+  }
+
+  // 快路径：命中缓存且目标文件仍在、非软链、不在保留目录，直接复用免全库扫盘
+  const cache = assetNameCacheOf(root)
+  const cachedRel = cache.get(wanted)
+  if (cachedRel !== undefined) {
+    if (!isExcluded(cachedRel)) {
+      const cachedAbs = join(root, cachedRel)
+      try {
+        const st = lstatSync(cachedAbs)
+        if (!st.isSymbolicLink() && st.isFile()) return cachedAbs
+      } catch {
+        // 文件已被删或移走，下面清缓存并回退全库扫描
+      }
+    }
+    cache.delete(wanted)
+  }
+
+  let found: string | null = null
+  const walk = (absDir: string, relDir: string): void => {
+    let entries: Dirent[]
+    try {
+      entries = readdirSync(absDir, { withFileTypes: true })
+    } catch {
+      // 并发删目录或无读取权限时跳过该分支，不让单目录异常拖垮整个查找
+      return
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue
+      const rel = relDir === '' ? entry.name : `${relDir}/${entry.name}`
+      if (entry.isDirectory()) {
+        if (isExcluded(rel)) continue
+        walk(join(absDir, entry.name), rel)
+      } else if (entry.isFile() && entry.name.toLowerCase() === wanted) {
+        if (found === null || rel.localeCompare(found) < 0) found = rel
+      }
+    }
+  }
+  walk(root, '')
+  if (found !== null) {
+    if (cache.size >= ASSET_NAME_CACHE_LIMIT) {
+      const oldest = cache.keys().next().value
+      if (oldest !== undefined) cache.delete(oldest)
+    }
+    cache.set(wanted, found)
+    return join(root, found)
+  }
+  return null
+}
+
+/** 读取并回送单个 vault 附件（白名单 + 拒软链 + 大小上限 + etag 协商）；缺失/越界统一按 404 处理 */
+function serveVaultAsset(
+  req: IncomingMessage,
+  res: ServerResponse,
+  abs: string | null,
+  headOnly: boolean,
+): void {
+  const notFound = (): void => {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('not found')
+  }
+  if (!abs) {
+    notFound()
+    return
+  }
+  // 先校验扩展名白名单再触盘：避免对大体积非图片文件返回 413 泄露存在性
+  const ext = extname(abs).toLowerCase()
+  const contentType = ASSET_CONTENT_TYPES[ext]
+  if (!contentType) {
+    notFound()
+    return
+  }
+  let st: Stats | null = null
+  try {
+    // 使用 lstatSync 拒绝符号链接，防止仓内软链把非图片文件伪装成图片后缀绕过白名单
+    st = lstatSync(abs)
+  } catch {
+    // stat 与读取之间文件可能被外部删掉，按不存在处理
+  }
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    notFound()
+    return
+  }
+  if (st.size > MAX_ASSET_BYTES) {
+    res.writeHead(413, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('asset too large')
+    return
+  }
+  let buf: Buffer
+  try {
+    buf = readFileSync(abs)
+  } catch {
+    notFound()
+    return
+  }
+  const etag = etagOfBytes(buf)
+  const inm = req.headers['if-none-match']
+  if (etagMatchesHeader(typeof inm === 'string' ? inm : undefined, etag)) {
+    res.writeHead(304, { etag: `"${etag}"`, 'cache-control': 'no-cache' })
+    res.end()
+    return
+  }
+  const headers: Record<string, string> = {
+    'content-type': contentType,
+    'content-length': String(buf.length),
+    // 图片允许协商缓存（切笔记回来走 304），但不能长缓存：外部改盘后要能刷出新图
+    'cache-control': 'no-cache',
+    etag: `"${etag}"`,
+    'x-content-type-options': 'nosniff',
+  }
+  if (ext === '.svg') {
+    // 直接导航到 SVG 时其中的脚本会在同源执行；CSP + sandbox 隔离为 opaque origin 且只允许作为图片渲染
+    headers['content-security-policy'] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+  }
+  res.writeHead(200, headers)
+  if (headOnly) {
+    res.end()
+    return
+  }
+  res.end(buf)
 }
 
 /**
@@ -265,6 +443,69 @@ export async function handleWebRequest(
         return true
       }
       sendJson(res, 200, { tags, total: tags.length }, method === 'HEAD')
+    } catch (err) {
+      if (err instanceof VaultPathError || err instanceof VaultError) {
+        sendJson(res, 400, { error: err.message }, method === 'HEAD')
+        return true
+      }
+      throw err
+    }
+    return true
+  }
+
+  if (pathname === '/api/asset') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendMethodNotAllowed(res, 'GET, HEAD')
+      return true
+    }
+    const pathParam = url.searchParams.get('path')
+    const nameParam = url.searchParams.get('name')
+    if ((pathParam === null) === (nameParam === null)) {
+      sendJson(res, 400, { error: 'path 与 name 必须二选一' }, method === 'HEAD')
+      return true
+    }
+    try {
+      // path：按 vault 相对路径直取（含 ../ 越界与保留目录校验）；
+      // name：Obsidian `![[a.png]]` 嵌入式的全库文件名搜索，带路径分隔符属于非法输入
+      if (pathParam !== null) {
+        const abs = resolveWithin(opts.ctx.root, pathParam, { checkExcluded: true })
+        serveVaultAsset(req, res, abs, method === 'HEAD')
+        return true
+      }
+      const rawName = (nameParam as string).trim().replace(/\\/g, '/')
+      if (!rawName || rawName.includes('/') || rawName.includes('\0')) {
+        sendJson(res, 400, { error: 'name 只能是文件名，不含路径' }, method === 'HEAD')
+        return true
+      }
+      // 非白名单扩展名直接拒绝，避免触发全库同步扫盘
+      if (!ASSET_CONTENT_TYPES[extname(rawName).toLowerCase()]) {
+        serveVaultAsset(req, res, null, method === 'HEAD')
+        return true
+      }
+      serveVaultAsset(req, res, findAssetByName(opts.ctx.root, rawName), method === 'HEAD')
+    } catch (err) {
+      if (err instanceof VaultPathError) {
+        sendJson(res, 400, { error: err.message }, method === 'HEAD')
+        return true
+      }
+      throw err
+    }
+    return true
+  }
+
+  if (pathname === '/api/backlinks') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendMethodNotAllowed(res, 'GET, HEAD')
+      return true
+    }
+    const relPath = url.searchParams.get('path')
+    if (!relPath || !relPath.trim()) {
+      sendJson(res, 400, { error: '缺少 path 参数' }, method === 'HEAD')
+      return true
+    }
+    try {
+      const { rel } = resolveNotePath(opts.ctx.root, relPath)
+      sendJson(res, 200, { path: rel, backlinks: findBacklinks(opts.ctx, rel) }, method === 'HEAD')
     } catch (err) {
       if (err instanceof VaultPathError || err instanceof VaultError) {
         sendJson(res, 400, { error: err.message }, method === 'HEAD')
