@@ -12,7 +12,8 @@ import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { findBacklinks } from './backlinks.ts'
 import type { VaultChangeHub } from './events.ts'
-import { etagOfBytes } from './hash.ts'
+import { buildVaultGraph } from './graph.ts'
+import { etagOf, etagOfBytes } from './hash.ts'
 import { isExcluded, resolveNotePath, resolveWithin, VaultPathError } from './paths.ts'
 import { searchNotes } from './search.ts'
 import { buildTagIndex, expandTagPaths } from './tags.ts'
@@ -506,6 +507,42 @@ export async function handleWebRequest(
     try {
       const { rel } = resolveNotePath(opts.ctx.root, relPath)
       sendJson(res, 200, { path: rel, backlinks: findBacklinks(opts.ctx, rel) }, method === 'HEAD')
+    } catch (err) {
+      if (err instanceof VaultPathError || err instanceof VaultError) {
+        sendJson(res, 400, { error: err.message }, method === 'HEAD')
+        return true
+      }
+      throw err
+    }
+    return true
+  }
+
+  if (pathname === '/api/graph') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendMethodNotAllowed(res, 'GET, HEAD')
+      return true
+    }
+    try {
+      const graph = buildVaultGraph(opts.ctx)
+      const body = JSON.stringify(graph)
+      const etag = etagOf(body)
+      const etagHeader = `"${etag}"`
+      const inm = req.headers['if-none-match']
+      if (etagMatchesHeader(typeof inm === 'string' ? inm : undefined, etag)) {
+        res.writeHead(304, { etag: etagHeader, 'cache-control': 'no-store' })
+        res.end()
+        return true
+      }
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        etag: etagHeader,
+      })
+      if (method === 'HEAD') {
+        res.end()
+        return true
+      }
+      res.end(body)
     } catch (err) {
       if (err instanceof VaultPathError || err instanceof VaultError) {
         sendJson(res, 400, { error: err.message }, method === 'HEAD')

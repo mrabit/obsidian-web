@@ -444,6 +444,26 @@ test('E2E: dist/index.js 同时提供 Web 只读预览、实时 SSE 推送，并
     }
     assert.deepEqual(blApiBody.backlinks, [{ path: 'notes/ref.md', kind: 'wikilink' }])
 
+    const graphApiRes = await fetch(`${proc.baseUrl}/api/graph`)
+    assert.equal(graphApiRes.status, 200)
+    const graphEtag = graphApiRes.headers.get('etag')
+    assert.ok(graphEtag)
+    const graphBody = (await graphApiRes.json()) as {
+      nodes: Array<{ id: string; kind: string }>
+      edges: Array<{ source: string; target: string; kind: string }>
+    }
+    assert.ok(graphBody.nodes.some((n) => n.id === 'notes/guide.md'))
+    assert.ok(
+      graphBody.edges.some(
+        (e) =>
+          e.source === 'notes/ref.md' && e.target === 'notes/guide.md' && e.kind === 'wikilink',
+      ),
+    )
+    const graphNotMod = await fetch(`${proc.baseUrl}/api/graph`, {
+      headers: { 'if-none-match': graphEtag },
+    })
+    assert.equal(graphNotMod.status, 304)
+
     const noteUrl = `${proc.baseUrl}/api/note?path=${encodeURIComponent('notes/guide.md')}`
     const noteRes = await fetch(noteUrl)
     assert.equal(noteRes.status, 200)

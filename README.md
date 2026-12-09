@@ -8,7 +8,8 @@ Obsidian Vault 的 **MCP Server** + 同端口内置**纯只读 Web 预览器**�
 
 ### 只读 Web 预览器
 
-- **三栏布局**：左侧文件树 / 正文搜索 / 标签面板（全库标签 + 选中标签的笔记清单），中间正文 + 折叠式 Frontmatter 属性面板，右侧大纲 TOC（ScrollSpy 跟随）
+- **三栏布局**：左侧文件树 / 正文搜索 / 标签面板（全库标签 + 选中标签的笔记清单），中间正文 + 折叠式 Frontmatter 属性面板，右侧局部关系图谱 + 大纲 TOC（ScrollSpy 跟随）
+- **关系图谱（全局 + 局部）**：Canvas 四叉树力导向渲染（零额外运行时依赖）；顶栏或 `Cmd/Ctrl+G` 切换全屏全局图谱（`/?view=graph` 深链），支持缩放/平移/拖拽节点、双指触控缩放、悬停高亮邻居、按顶层目录自动着色与图例筛选、节点搜索过滤、孤立笔记/标签/未创建双链/方向箭头开关与实时力学调参；右栏内置当前笔记的 1 跳 / 2 跳局部图谱，点击邻居节点即可跳转，配合 `/api/graph` ETag 304 随 SSE 平滑增量更新
 - **可点击标签**：正文 `#标签` 与 Frontmatter `tags`/`tag` 的值渲染成胶囊，点击在左栏「标签」面板列出含该标签（按 Obsidian 语义同时包含 `parent/child` 子标签）的笔记；地址栏 `/?tag=xxx` 可分享与刷新还原
 - **响应式三档断点**：`>1024px` 三栏；`769–1024px` 左栏收窄、右栏默认收起；`≤768px` 左右栏改为抽屉，点遮罩 / `Esc` / 打开笔记自动收起，适配 iOS 刘海与底部横条
 - **Obsidian 语法渲染**：支持 `[[双链]]`（短名/路径/别名/`#标题` 锚点/未解析标记）、`![[嵌入]]`（图片按文件名全库解析、笔记转为可点链接）、标准 Markdown 站内相对链接（相对当前笔记目录解析，不再 404）、Callout（含可折叠区块）、GFM 表格与任务列表、代码块语法高亮与一键复制；不支持 `$...$` 数学公式（避免运维脚本里的环境变量被渲染）；HTML 全量经 DOMPurify 消毒
@@ -93,6 +94,7 @@ VAULT_PATH=/path/to/your/vault SNAPSHOT_DIR=/tmp/obsidian-snapshots npm start
 | `/api/asset?path=...`           | `GET`  | 只读读取 vault 内附件（图片扩展名白名单 + 32MB 上限 + etag 协商缓存）        |
 | `/api/asset?name=...`           | `GET`  | 按文件名全库搜索附件（服务 `![[a.png]]` 嵌入；跳过保留目录与符号链接）       |
 | `/api/backlinks?path=...`       | `GET`  | 列出指向该笔记的反向链接（双链、嵌入与站内 markdown 相对链接）               |
+| `/api/graph`                    | `GET`  | 全库关系图谱（笔记、未创建双链、标签节点与有向边，支持 `If-None-Match` 304） |
 | `/api/events`                   | `GET`  | SSE 实时变更事件流（`ready` / `change` / `ping`）                            |
 | `/mcp`、`/mcp/`                 | `POST` | 无状态 Streamable HTTP MCP 端点（配置 `AUTH_TOKEN` 时强制 Bearer 鉴权）      |
 | `/healthz`                      | `GET`  | 免鉴权健康检查（返回状态、版本号、工具数与运行时长）                         |

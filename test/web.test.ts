@@ -512,3 +512,47 @@ test('/api/backlinks 返回指向该笔记的反链，path 归一化补 .md 并�
     assert.equal(escape.status, 400)
   })
 })
+
+test('/api/graph 返回全库节点与边，支持 ETag 304 与 HEAD，拒绝非 GET/HEAD', async () => {
+  await withWebServer(async ({ url, sb }) => {
+    sb.write('tech/a.md', '连到 [[b]] 与 [[待写]] #ops\n')
+    sb.write('tech/b.md', '正文\n')
+
+    const res = await fetch(`${url}/api/graph`)
+    assert.equal(res.status, 200)
+    const etag = res.headers.get('etag')
+    assert.ok(etag && etag.startsWith('"'))
+    const body = (await res.json()) as {
+      nodes: Array<{ id: string; kind: string }>
+      edges: Array<{ source: string; target: string; kind: string }>
+    }
+    assert.ok(body.nodes.some((n) => n.id === 'tech/a.md' && n.kind === 'note'))
+    assert.ok(body.nodes.some((n) => n.id === 'unresolved:待写' && n.kind === 'unresolved'))
+    assert.ok(body.nodes.some((n) => n.id === 'tag:ops' && n.kind === 'tag'))
+    assert.ok(
+      body.edges.some(
+        (e) => e.source === 'tech/a.md' && e.target === 'tech/b.md' && e.kind === 'wikilink',
+      ),
+    )
+
+    // 带 If-None-Match 命中 304
+    const notMod = await fetch(`${url}/api/graph`, { headers: { 'if-none-match': etag } })
+    assert.equal(notMod.status, 304)
+
+    // HEAD 返回 200 空体与相同 etag
+    const headRes = await fetch(`${url}/api/graph`, { method: 'HEAD' })
+    assert.equal(headRes.status, 200)
+    assert.equal(headRes.headers.get('etag'), etag)
+    assert.equal(await headRes.text(), '')
+
+    // POST 返回 405
+    const postRes = await fetch(`${url}/api/graph`, { method: 'POST' })
+    assert.equal(postRes.status, 405)
+
+    // 新增笔记后 etag 变化，返回 200 新图
+    sb.write('tech/c.md', '引用 [[a]]\n')
+    const updated = await fetch(`${url}/api/graph`, { headers: { 'if-none-match': etag } })
+    assert.equal(updated.status, 200)
+    assert.notEqual(updated.headers.get('etag'), etag)
+  })
+})

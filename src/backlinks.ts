@@ -53,7 +53,7 @@ function noteCacheOf(root: string): Map<string, NoteLinkCacheEntry> {
  * 全库原始链接索引（source → raw targets，按文件增量缓存）。
  * 只做词法与缓存，不做目标解析——解析依赖全库路径清单，放在 findBacklinks 里。
  */
-function buildLinkIndex(ctx: VaultCtx): Map<string, RawNoteLink[]> {
+export function buildLinkIndex(ctx: VaultCtx): Map<string, RawNoteLink[]> {
   // 反链索引必须看到全部笔记：不能沿用 listNotes 的 2000 篇默认上限
   const notes = listNotesStat(ctx, { limit: Number.POSITIVE_INFINITY })
   const cache = noteCacheOf(ctx.root)
@@ -111,7 +111,7 @@ function buildLinkIndex(ctx: VaultCtx): Map<string, RawNoteLink[]> {
 }
 
 /** 把原始链接目标解析到 vault 笔记路径；解析不了（站外、锚点、目标不存在）返回 null */
-function resolveRawLink(
+export function resolveRawLink(
   link: RawNoteLink,
   sourcePath: string,
   pathIndex: NotePathIndex,

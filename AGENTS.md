@@ -35,10 +35,11 @@ src/tags.ts     标签索引：合并 frontmatter tags/tag 与正文 #tag，按�
 src/tag-syntax.ts  标签词法（前后端共用）：marked inline extension、边界规则、token 树遍历、`[[双链]]` 与 `![[嵌入]]` 词法；单一实现避免双 parser 漂移
 src/note-links.ts  站内链接解析（前后端共用）：双链/嵌入目标解析、markdown 相对链接按笔记目录解析、token 树原始链接收集
 src/backlinks.ts   反链索引：与 tags.ts 同一套按文件增量缓存，wikilink / embed / md-link 三种来源
+src/graph.ts       关系图谱构建：复用 backlinks.ts 与 tags.ts 增量缓存汇总全库笔记、悬空双链与标签节点及有向边
 src/vault.ts    纯函数式 vault 操作，所有守卫、YAML AST frontmatter 读写与可选 onChange 通知钩子
 src/trash.ts    回收站列举与还原（还原触发 onChange）
 src/events.ts   进程内 Vault 变更广播中心（VaultChangeHub）：MCP 即时推送 + 有 SSE 连接时按需轮询兜底 + 25s ping 心跳
-src/web.ts      纯只读 Web 静态服务、/api/notes、/api/note（If-None-Match 304）、/api/search、/api/tags、/api/asset（附件白名单 + etag）、/api/backlinks、/api/events（SSE）
+src/web.ts      纯只读 Web 静态服务、/api/notes、/api/note（If-None-Match 304）、/api/search、/api/tags、/api/asset（附件白名单 + etag）、/api/backlinks、/api/graph（If-None-Match 304）、/api/events（SSE）
 src/mcp.ts      MCP 工具注册（17 个工具）
 src/http.ts     无状态 Streamable HTTP（POST /mcp + GET /healthz + 只读 Web/SSE），包装 server.close() 防 SSE 挂起
 src/config.ts   环境变量解析与启动守卫（pathsOverlap / PORT / AUTH_TOKEN）
@@ -124,13 +125,13 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 
 `AUTH_TOKEN` 存在时，所有 `/mcp` 和 `/mcp/` 请求必须带 `Authorization: Bearer <token>`（auth-scheme 大小写不敏感，按 RFC 7235），比较用 `timingSafeEqual`（定长比较，不泄漏前缀）。`/healthz` 始终免鉴权，供容器 HEALTHCHECK 用。
 
-Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/api/note`、`/api/search`、`/api/tags`、`/api/asset`、`/api/backlinks`、`/api/events`）**只提供只读查询、不暴露任何写入/快照/回收站能力**，暂不做独立鉴权，由外层反向代理网关负责访问控制。未知路径继续严格返回 `404`（不做 SPA fallback，笔记导航走 `/?note=...` 查询参数）。`/api/asset` 只按图片扩展名白名单放行（超 32MB 拒绝、SVG 带 CSP 沙箱、`name=` 搜索跳过保留目录与符号链接），白名单外的一律 404。
+Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/api/note`、`/api/search`、`/api/tags`、`/api/asset`、`/api/backlinks`、`/api/graph`、`/api/events`）**只提供只读查询、不暴露任何写入/快照/回收站能力**，暂不做独立鉴权，由外层反向代理网关负责访问控制。未知路径继续严格返回 `404`（不做 SPA fallback，笔记导航走 `/?note=...` 查询参数，全局图谱走 `/?view=graph`）。`/api/asset` 只按图片扩展名白名单放行（超 32MB 拒绝、SVG 带 CSP 沙箱、`name=` 搜索跳过保留目录与符号链接），白名单外的一律 404。
 
 没设 `AUTH_TOKEN` 时服务**不做任何校验**——任何能访问 `:38472` 的机器都能读写删整个 vault。启动日志会明确打印 `(auth: NONE)` 警告。token 放在仓库根的 `.env`（已 gitignore，权限 600），由 compose 的 `AUTH_TOKEN=${AUTH_TOKEN:-}` 注入。
 
 ## Web 预览器与实时同步
 
-- **前端构建**：Vite + React + TypeScript 打包至 `dist/web/`，默认暗色并支持浅色切换；支持三栏布局（文件树+全文/文件名搜索+标签面板、正文+Frontmatter 属性、大纲 TOC ScrollSpy）、`Cmd/Ctrl+K` 快搜、`[[双链]]` 站内跳转、标准 Markdown 站内相对链接（`src/note-links.ts` 解析，相对当前笔记目录）、`![[嵌入]]`（图片走 `/api/asset`、笔记转链接）、`#锚点` 本页跳转（NoteView 点击委托兜底 slug 化查找）、正文 `#标签` 与 Frontmatter `tags` 值可点击（左栏标签面板列笔记，`/?tag=xxx` 深链）、正文下方反向链接面板、Obsidian Callout、代码块高亮与一键复制；笔记列表/单篇读取/标签/反链加载失败均有可见错误态与重试入口；不支持 `$...$` 数学公式解析（避免运维脚本里的环境变量被渲染）；HTML 输出全量经 DOMPurify 消毒。
+- **前端构建**：Vite + React + TypeScript 打包至 `dist/web/`，默认暗色并支持浅色切换；支持三栏布局（文件树+全文/文件名搜索+标签面板、正文+Frontmatter 属性、右栏局部关系图谱+大纲 TOC ScrollSpy）、全局关系图谱（`/?view=graph` 与 `Cmd/Ctrl+G`，零新增依赖的 Barnes-Hut 四叉树力导向 + HTML5 Canvas，支持缩放/平移/拖拽/双指缩放、悬停高亮邻居、按顶层目录配色与图例高亮、搜索过滤、孤立/标签/未创建双链/方向箭头开关与力学滑块，随 SSE 通过 `/api/graph` ETag 304 增量平滑更新）、`Cmd/Ctrl+K` 快搜、`[[双链]]` 站内跳转、标准 Markdown 站内相对链接（`src/note-links.ts` 解析，相对当前笔记目录）、`![[嵌入]]`（图片走 `/api/asset`、笔记转链接）、`#锚点` 本页跳转（NoteView 点击委托兜底 slug 化查找）、正文 `#标签` 与 Frontmatter `tags` 值可点击（左栏标签面板列笔记，`/?tag=xxx` 深链）、正文下方反向链接面板、Obsidian Callout、代码块高亮与一键复制；笔记列表/单篇读取/标签/反链/图谱加载失败均有可见错误态与重试入口；不支持 `$...$` 数学公式解析（避免运维脚本里的环境变量被渲染）；HTML 输出全量经 DOMPurify 消毒。
 - **响应式三档断点**：`>1024px` 为原始三栏；`769–1024px` 左栏收窄至 236px、右栏默认收起（`App.tsx` 用 `rightCollapsedOverride: boolean | null`，`null` 跟随断点，用户手动切换后跨断点保持其意图）；`≤768px` 左右栏改为离屏抽屉（`position:fixed` + `translateX`，宽 `min(85vw, 300px)`），由独立的 `mobileDrawer` 状态驱动，不使用桌面 `leftCollapsed`/`rightCollapsed`；点遮罩、`Esc`、开笔记、跳大纲、`Cmd/Ctrl+K`、浏览器前进/后退都会自动收起。
 - **响应的两个坑**：移动端给 `.toc-item` 加高度只能用 `padding`，改 `display:flex` 会废掉基样式的单行省略号。安全区适配（`env(safe-area-inset-*)`）依赖 `web/index.html` 的 `viewport-fit=cover`，删掉它所有 iOS 安全区样式会静默失效；安全区只能加在贴视口边缘的 `.topbar` / `.reader-scroll` 上，**不能加在侧栏**——`border-box` 下 padding 会算进 width，右栏收起（`width:0`）时还会被撑出一条露出来。`.topbar` 在 `border-box` 下的高度用 `calc(46px + env(safe-area-inset-top))`，不能用固定 `min-height`。`#sync-label` 是 live region，移动端只能视觉隐藏（`clip-path`），`display:none` 会连读屏一起消失。
 - **实时同步双保险 + 反代降级**：MCP 写/删/移/还原成功后经 `VaultChangeHub.notify()` 毫秒级推送 `event: change`；仅在有活跃 SSE 客户端时启动 1.5s 按需轮询兜底外部改盘，无客户端零后台开销；前端检测 35s 无 `ready`/`ping`/`change` 或断连时自动降级短轮询，SSE 恢复后自动切回纯推送。

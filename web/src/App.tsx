@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { normalizeTagQuery } from '../../src/tag-syntax.ts'
 import {
+  buildGraphUrl,
   buildNoteUrl,
   buildTagUrl,
   urlTagForNoteNavigation,
   createLatestRequestGuard,
   createNoteNavigationGate,
   fetchBacklinks,
+  fetchGraph,
   fetchNote,
   fetchNotes,
   fetchTags,
@@ -15,6 +17,7 @@ import {
   type NoteListItem,
   type NotePayload,
   type TagEntryItem,
+  type VaultGraphPayload,
 } from './api.ts'
 import { NoteView } from './components/NoteView.tsx'
 import { QuickSwitcher } from './components/QuickSwitcher.tsx'
@@ -172,7 +175,7 @@ export function App() {
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => loadExpandedFolders())
   const [scrollActiveSeq, setScrollActiveSeq] = useState(0)
 
-  const [viewMode, setViewMode] = useState<'home' | 'note' | 'deleted'>('home')
+  const [viewMode, setViewMode] = useState<'home' | 'note' | 'deleted' | 'graph'>('home')
   const [currentPath, setCurrentPath] = useState<string | null>(null)
   const [notePayload, setNotePayload] = useState<NotePayload | null>(null)
   const [noteError, setNoteError] = useState<string | null>(null)
@@ -181,6 +184,10 @@ export function App() {
   const [backlinksError, setBacklinksError] = useState<string | null>(null)
   // 最近一次成功拿到反链的笔记路径：用于区分首次加载失败与后台刷新抖动
   const backlinksLoadedPathRef = useRef<string | null>(null)
+  const [graph, setGraph] = useState<VaultGraphPayload | null>(null)
+  const [graphError, setGraphError] = useState<string | null>(null)
+  const hasGraphRef = useRef(false)
+  const graphEtagRef = useRef<string | undefined>(undefined)
   const [frontmatterHighlight, setFrontmatterHighlight] = useState<FrontmatterHighlight | null>(
     null,
   )
@@ -196,9 +203,14 @@ export function App() {
   const listGuardRef = useRef(createLatestRequestGuard())
   const tagGuardRef = useRef(createLatestRequestGuard())
   const backlinkGuardRef = useRef(createLatestRequestGuard())
+  const graphGuardRef = useRef(createLatestRequestGuard())
   const lastPathSigRef = useRef('')
   const lastListSigRef = useRef('')
   const currentPathRef = useRef<string | null>(null)
+  const lastNotePathRef = useRef<string | null>(null)
+  const [lastNotePath, setLastNotePath] = useState<string | null>(null)
+  const viewModeRef = useRef<'home' | 'note' | 'deleted' | 'graph'>('home')
+  viewModeRef.current = viewMode
   const currentEtagRef = useRef<string | null>(null)
   const scrollActionSeqRef = useRef(0)
   const lastHandledScrollSeqRef = useRef(0)
@@ -344,11 +356,66 @@ export function App() {
     setScrollAction(null)
     setViewMode('home')
     setActiveHeadingId(null)
+    lastNotePathRef.current = null
+    setLastNotePath(null)
     if (clearTag) setActiveTag(null)
     if (readerScrollRef.current) readerScrollRef.current.scrollTop = 0
     document.title = 'Obsidian Vault Preview'
     if (pushUrl) {
       history.pushState(null, '', '/')
+    }
+  }, [])
+
+  /** 切到全局关系图谱；保留最近阅读笔记路径用于高亮及再次切回 */
+  const showGraph = useCallback((pushUrl: boolean) => {
+    if (currentPathRef.current) {
+      lastNotePathRef.current = currentPathRef.current
+      setLastNotePath(currentPathRef.current)
+    }
+    const ticket = navGateRef.current.beginUserNavigation(null)
+    navGateRef.current.markLoaded(null, ticket)
+    backlinkGuardRef.current.next()
+    backlinksLoadedPathRef.current = null
+    currentPathRef.current = null
+    currentEtagRef.current = null
+    noteRetryRef.current = null
+    setCurrentPath(null)
+    setNotePayload(null)
+    setNoteError(null)
+    setBacklinks([])
+    setBacklinksError(null)
+    setFrontmatterHighlight(null)
+    setScrollAction(null)
+    setViewMode('graph')
+    setActiveHeadingId(null)
+    document.title = '关系图谱 — Obsidian Vault'
+    if (pushUrl) {
+      const nextUrl = buildGraphUrl(new URLSearchParams(location.search).get('tag'))
+      if (location.pathname + location.search + location.hash !== nextUrl) {
+        history.pushState(null, '', nextUrl)
+      }
+    }
+  }, [])
+
+  /** 关系图谱增量刷新（带 If-None-Match 304 跳过无变化重绘） */
+  const refreshGraph = useCallback(async (opts: { background?: boolean } = {}): Promise<void> => {
+    const token = graphGuardRef.current.next()
+    try {
+      const res = await fetchGraph(graphEtagRef.current)
+      if (!graphGuardRef.current.isCurrent(token)) return
+      if (res.status === 'not-modified') {
+        setGraphError(null)
+        return
+      }
+      graphEtagRef.current = res.etag ?? undefined
+      hasGraphRef.current = true
+      setGraph(res.graph)
+      setGraphError(null)
+    } catch (err) {
+      console.error('[obsidian-preview] load graph failed:', err)
+      if (!graphGuardRef.current.isCurrent(token)) return
+      if (opts.background && hasGraphRef.current) return
+      setGraphError(err instanceof Error ? err.message : '加载关系图谱失败')
     }
   }, [])
 
@@ -432,6 +499,8 @@ export function App() {
         const pathChanged = currentPathRef.current !== note.path
         const prevScrollTop = readerScrollRef.current?.scrollTop ?? 0
         currentPathRef.current = note.path
+        lastNotePathRef.current = note.path
+        setLastNotePath(note.path)
         currentEtagRef.current = note.etag
         navGateRef.current.markLoaded(note.path, ticket)
 
@@ -612,10 +681,14 @@ export function App() {
       refreshList: boolean
       refreshNote: boolean
       refreshTags?: boolean
+      refreshGraph?: boolean
       ts?: number
     }) => {
       if (opts.refreshTags) {
         void refreshTags()
+      }
+      if (opts.refreshGraph) {
+        void refreshGraph({ background: true })
       }
       if (opts.refreshList) {
         await refreshNotesList()
@@ -640,34 +713,40 @@ export function App() {
         setSyncTime(formatTime(new Date(opts.ts)))
       }
     },
-    [refreshNotesList, refreshTags, refreshBacklinks, openNote],
+    [refreshNotesList, refreshTags, refreshGraph, refreshBacklinks, openNote],
   )
 
   const syncFromLocation = useCallback(() => {
     const params = new URLSearchParams(location.search)
+    const viewParam = params.get('view')
     const noteParam = params.get('note')
     const tagParam = params.get('tag')
     const headingId = safeDecodeHash(location.hash)
     // 与 TagPanel / 后端同一口径：`/?tag=%23`、`/?tag=/` 这类退化值不算有标签
     const normalizedTag = normalizeTagQuery(tagParam)
     const hasTag = normalizedTag !== ''
-    // 移动端直接打开 /?tag=xxx（不带 note）时，结果全在左栏抽屉里，不弹出来用户什么都看不到
-    setMobileDrawer(hasTag && !noteParam && matchesMedia(MOBILE_MEDIA_QUERY) ? 'left' : 'none')
+    const isGraphView = viewParam === 'graph'
+    // 移动端直接打开 /?tag=xxx（不带 note 且非图谱）时，结果全在左栏抽屉里，不弹出来用户什么都看不到
+    setMobileDrawer(
+      hasTag && !noteParam && !isGraphView && matchesMedia(MOBILE_MEDIA_QUERY) ? 'left' : 'none',
+    )
     setActiveTag(hasTag ? normalizedTag : null)
     if (hasTag) {
       setSidebarTab('tags')
       // 桌面端也要把左栏展开，否则前进/后退回到 /?tag=xxx 时结果被折叠在侧栏里看不到
       if (!matchesMedia(MOBILE_MEDIA_QUERY)) setLeftCollapsed(false)
-    } else if (noteParam) {
+    } else if (noteParam || isGraphView) {
       // 后退丢掉 tag 时，别把用户留在空的「标签」tab 上
       setSidebarTab((tab) => (tab === 'tags' ? 'files' : tab))
     }
-    if (noteParam) {
+    if (isGraphView) {
+      showGraph(false)
+    } else if (noteParam) {
       void openNote(noteParam, { pushUrl: false, headingId, fromUrl: true })
     } else {
       showHome(false, tagParam === null)
     }
-  }, [openNote, showHome])
+  }, [openNote, showGraph, showHome])
 
   // 启动加载、popstate 同步与 SSE 实时推送
   useEffect(() => {
@@ -682,22 +761,34 @@ export function App() {
         void handleBackgroundSync({
           refreshList: needListRefresh,
           refreshNote: needNoteRefresh,
-          // 任何变更都可能改写 tags/#tag，标签索引一律重取（服务端有盘上签名缓存兜底）
+          // 任何变更都可能改写 tags/#tag 或双链，标签与图谱一律重取（服务端有缓存 + 304 兜底）
           refreshTags: true,
+          refreshGraph: true,
           ts: payload.ts,
         })
       },
       onReconnect: () => {
-        void handleBackgroundSync({ refreshList: true, refreshNote: true, refreshTags: true })
+        void handleBackgroundSync({
+          refreshList: true,
+          refreshNote: true,
+          refreshTags: true,
+          refreshGraph: true,
+        })
       },
       onPollTick: () => {
-        void handleBackgroundSync({ refreshList: true, refreshNote: true, refreshTags: true })
+        void handleBackgroundSync({
+          refreshList: true,
+          refreshNote: true,
+          refreshTags: true,
+          refreshGraph: true,
+        })
       },
     })
 
     let cancelled = false
-    // 标签不阻塞首屏：先并行发起，笔记列表就绪后立即打开目标笔记
+    // 标签与图谱均不阻塞首屏：并行发起，笔记列表就绪后立即打开目标视图
     void refreshTags()
+    void refreshGraph()
     void refreshNotesList().then(() => {
       if (cancelled) return
       syncFromLocation()
@@ -711,7 +802,7 @@ export function App() {
       window.removeEventListener('popstate', onPopState)
       syncClient.stop()
     }
-  }, [handleBackgroundSync, refreshNotesList, refreshTags, syncFromLocation])
+  }, [handleBackgroundSync, refreshNotesList, refreshTags, refreshGraph, syncFromLocation])
 
   useEffect(() => {
     if (!isMobile) setMobileDrawer('none')
@@ -721,7 +812,18 @@ export function App() {
     setMobileDrawer('none')
   }, [])
 
-  // 全局快捷键：Cmd/Ctrl+K 快搜，Cmd/Ctrl+Shift+F 全文搜索
+  const toggleGraphView = useCallback(() => {
+    closeMobileDrawer()
+    if (viewModeRef.current === 'graph') {
+      const prev = lastNotePathRef.current
+      if (prev) void openNote(prev, { pushUrl: true })
+      else showHome(true)
+    } else {
+      showGraph(true)
+    }
+  }, [closeMobileDrawer, openNote, showGraph, showHome])
+
+  // 全局快捷键：Cmd/Ctrl+K 快搜，Cmd/Ctrl+Shift+F 全文搜索，Cmd/Ctrl+G 关系图谱
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.isComposing || ev.keyCode === 229) return
@@ -736,6 +838,9 @@ export function App() {
         else setLeftCollapsed(false)
         setSidebarTab('search')
         setSearchFocusSeq((n) => n + 1)
+      } else if (mod && !ev.shiftKey && ev.key.toLowerCase() === 'g') {
+        ev.preventDefault()
+        toggleGraphView()
       } else if (ev.key === 'Escape') {
         setQuickOpen(false)
         setMobileDrawer('none')
@@ -743,7 +848,7 @@ export function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isMobile])
+  }, [isMobile, toggleGraphView])
 
   const handleToggleFolder = useCallback((folderPath: string) => {
     setExpandedFolders((prev) => {
@@ -775,7 +880,12 @@ export function App() {
         else setLeftCollapsed(false)
         setSidebarTab('tags')
       }
-      const nextUrl = buildTagUrl(tag, currentPathRef.current, activeHeadingId)
+      const nextUrl = buildTagUrl(
+        tag,
+        currentPathRef.current,
+        activeHeadingId,
+        viewModeRef.current === 'graph' ? 'graph' : null,
+      )
       // 必须把 hash 一并比较，否则带锚点的地址永远「不相等」，每次点击都重复压历史
       if (location.pathname + location.search + location.hash !== nextUrl) {
         history.pushState(null, '', nextUrl)
@@ -784,10 +894,28 @@ export function App() {
     [isMobile, activeHeadingId],
   )
 
+  const handleOpenNoteDirect = useCallback(
+    (path: string, headingId?: string) => {
+      closeMobileDrawer()
+      void openNote(path, { pushUrl: true, headingId })
+    },
+    [closeMobileDrawer, openNote],
+  )
+
+  const handleOpenLocalNote = useCallback(
+    (path: string) => {
+      closeMobileDrawer()
+      void openNote(path, { pushUrl: true })
+    },
+    [closeMobileDrawer, openNote],
+  )
+
   const effectiveLeftCollapsed = isMobile ? mobileDrawer !== 'left' : leftCollapsed
   const defaultRightCollapsed = isTablet
   const rightCollapsed = rightCollapsedOverride ?? defaultRightCollapsed
-  const effectiveRightCollapsed = isMobile ? mobileDrawer !== 'right' : rightCollapsed
+  // 全局图谱视图下无大纲与局部图谱，自动收起右栏把完整画布空间还给图谱
+  const effectiveRightCollapsed =
+    viewMode === 'graph' ? true : isMobile ? mobileDrawer !== 'right' : rightCollapsed
 
   return (
     <div id="app" className="app-shell">
@@ -875,6 +1003,15 @@ export function App() {
             void refreshBacklinks(path)
           }
         }}
+        graph={graph}
+        graphError={graphError}
+        onRetryGraph={() => {
+          setGraphError(null)
+          graphEtagRef.current = undefined
+          void refreshGraph()
+        }}
+        activeGraphNotePath={currentPath ?? lastNotePath}
+        theme={theme}
         renderedHtml={rendered.html}
         frontmatterHighlight={frontmatterHighlight}
         syncStatus={syncStatus}
@@ -890,19 +1027,32 @@ export function App() {
           if (isMobile) setMobileDrawer((d) => (d === 'right' ? 'none' : 'right'))
           else setRightCollapsedOverride((v) => !(v ?? defaultRightCollapsed))
         }}
+        onToggleGraph={toggleGraphView}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onGoHome={() => showHome(true)}
         onOpenTag={handleSelectTag}
-        onOpenNote={(path, headingId) => {
-          closeMobileDrawer()
-          void openNote(path, { pushUrl: true, headingId })
-        }}
+        onOpenNote={handleOpenNoteDirect}
       />
 
       <TocSidebar
         collapsed={effectiveRightCollapsed}
         headings={rendered.headings}
         activeHeadingId={activeHeadingId}
+        currentPath={viewMode === 'note' ? currentPath : null}
+        graph={graph}
+        graphError={graphError}
+        theme={theme}
+        onRetryGraph={() => {
+          setGraphError(null)
+          graphEtagRef.current = undefined
+          void refreshGraph()
+        }}
+        onOpenNote={handleOpenLocalNote}
+        onOpenTag={handleSelectTag}
+        onOpenGlobalGraph={() => {
+          closeMobileDrawer()
+          showGraph(true)
+        }}
         onJumpToHeading={(id) => {
           setActiveHeadingId(id)
           if (isMobile) closeMobileDrawer()

@@ -1,16 +1,25 @@
-import { Fragment, useEffect, useMemo, useRef, type MouseEvent, type RefObject } from 'react'
-import type { BacklinkItem, NoteListItem, NotePayload } from '../api.ts'
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  type MouseEvent,
+  type RefObject,
+} from 'react'
+import type { BacklinkItem, NoteListItem, NotePayload, VaultGraphPayload } from '../api.ts'
 import { slugifyHeading } from '../markdown.ts'
 import type { FrontmatterHighlight } from '../searchHighlight.ts'
 import type { SyncStatus } from '../sync.ts'
 import { normalizeFrontmatterTag, splitFrontmatterTagValue } from '../../../src/tag-syntax.ts'
+import { GlobalGraphView } from './GlobalGraphView.tsx'
 
 export interface NoteViewProps {
   notes: NoteListItem[]
   /** 首次加载笔记列表失败的错误信息（已有数据时为 null） */
   notesError: string | null
   onRetryNotes: () => void
-  viewMode: 'home' | 'note' | 'deleted'
+  viewMode: 'home' | 'note' | 'deleted' | 'graph'
   currentPath: string | null
   note: NotePayload | null
   /** 用户主动打开笔记但加载失败：显示可重试横幅，正文保留回滚前的旧笔记 */
@@ -19,6 +28,11 @@ export interface NoteViewProps {
   backlinks: BacklinkItem[]
   backlinksError: string | null
   onRetryBacklinks: () => void
+  graph: VaultGraphPayload | null
+  graphError: string | null
+  onRetryGraph: () => void
+  activeGraphNotePath?: string | null
+  theme: 'dark' | 'light'
   renderedHtml: string
   frontmatterHighlight: FrontmatterHighlight | null
   syncStatus: SyncStatus
@@ -28,6 +42,7 @@ export interface NoteViewProps {
   onScroll: () => void
   onToggleLeft: () => void
   onToggleRight: () => void
+  onToggleGraph: () => void
   onToggleTheme: () => void
   onGoHome: () => void
   onOpenNote: (path: string, headingId?: string) => void
@@ -265,6 +280,11 @@ export function NoteView({
   backlinks,
   backlinksError,
   onRetryBacklinks,
+  graph,
+  graphError,
+  onRetryGraph,
+  activeGraphNotePath = null,
+  theme,
   renderedHtml,
   frontmatterHighlight,
   syncStatus,
@@ -274,6 +294,7 @@ export function NoteView({
   onScroll,
   onToggleLeft,
   onToggleRight,
+  onToggleGraph,
   onToggleTheme,
   onGoHome,
   onOpenNote,
@@ -292,6 +313,7 @@ export function NoteView({
 
   const breadcrumbParts = currentPath ? currentPath.split('/') : []
   const fileName = note ? note.path.slice(note.path.lastIndexOf('/') + 1).replace(/\.md$/i, '') : ''
+  const handleOpenGraphNote = useCallback((path: string) => onOpenNote(path), [onOpenNote])
 
   const handleContentClick = (ev: MouseEvent<HTMLDivElement>) => {
     const target = ev.target as HTMLElement
@@ -359,7 +381,9 @@ export function NoteView({
             ☰
           </button>
           <nav id="breadcrumbs" className="breadcrumbs" aria-label="当前路径">
-            {breadcrumbParts.length === 0 ? (
+            {viewMode === 'graph' ? (
+              <span className="crumb-current">关系图谱</span>
+            ) : breadcrumbParts.length === 0 ? (
               <span className="crumb-current">全部笔记</span>
             ) : (
               breadcrumbParts.map((part, i) => {
@@ -394,6 +418,33 @@ export function NoteView({
           </div>
           <button
             type="button"
+            id="btn-graph"
+            className={`icon-btn${viewMode === 'graph' ? ' is-active' : ''}`}
+            title="打开/关闭关系图谱 (⌘G / Ctrl+G)"
+            aria-label="关系图谱"
+            aria-pressed={viewMode === 'graph'}
+            onClick={onToggleGraph}
+          >
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              aria-hidden="true"
+            >
+              <line x1="4.4" y1="5.2" x2="10.8" y2="3.8" />
+              <line x1="4.4" y1="6.4" x2="10.2" y2="11.2" />
+              <line x1="12" y1="5.2" x2="11.4" y2="10.4" />
+              <circle cx="3.2" cy="5.8" r="2" fill="currentColor" stroke="none" />
+              <circle cx="12.2" cy="3.6" r="1.8" fill="currentColor" stroke="none" />
+              <circle cx="11.2" cy="12" r="2.1" fill="currentColor" stroke="none" />
+            </svg>
+          </button>
+          <button
+            type="button"
             id="btn-theme"
             className="icon-btn"
             title="切换暗色/浅色主题"
@@ -402,29 +453,49 @@ export function NoteView({
           >
             ◐
           </button>
-          <button
-            type="button"
-            id="btn-toggle-right"
-            className="icon-btn"
-            title="折叠/展开右侧大纲"
-            aria-label="折叠/展开右侧大纲"
-            onClick={onToggleRight}
-          >
-            ≣
-          </button>
+          {viewMode !== 'graph' ? (
+            <button
+              type="button"
+              id="btn-toggle-right"
+              className="icon-btn"
+              title="折叠/展开右侧大纲"
+              aria-label="折叠/展开右侧大纲"
+              onClick={onToggleRight}
+            >
+              ≣
+            </button>
+          ) : null}
         </div>
       </header>
 
-      <main id="reader-scroll" ref={readerScrollRef} className="reader-scroll" onScroll={onScroll}>
+      {noteError ? (
+        <div className="load-error-banner top-error-banner" role="alert">
+          <p>读取笔记失败：{noteError}</p>
+          <button type="button" className="text-btn" onClick={onRetryNote}>
+            重试
+          </button>
+        </div>
+      ) : null}
+
+      {viewMode === 'graph' ? (
+        <GlobalGraphView
+          graph={graph}
+          graphError={graphError}
+          onRetryGraph={onRetryGraph}
+          theme={theme}
+          activeNotePath={activeGraphNotePath ?? currentPath}
+          onOpenNote={handleOpenGraphNote}
+          onOpenTag={onOpenTag}
+        />
+      ) : null}
+
+      <main
+        id="reader-scroll"
+        ref={readerScrollRef}
+        className={`reader-scroll${viewMode === 'graph' ? ' is-hidden' : ''}`}
+        onScroll={onScroll}
+      >
         <div id="reader-inner" className="reader-inner">
-          {noteError ? (
-            <div className="load-error-banner" role="alert">
-              <p>读取笔记失败：{noteError}</p>
-              <button type="button" className="text-btn" onClick={onRetryNote}>
-                重试
-              </button>
-            </div>
-          ) : null}
           <div id="empty-state" className={`empty-state${viewMode === 'home' ? '' : ' is-hidden'}`}>
             <h2>Obsidian Vault 只读预览</h2>
             {notesError && notes.length === 0 ? (
@@ -469,6 +540,9 @@ export function NoteView({
               </span>
               <span>
                 <kbd>⌘⇧F</kbd> / <kbd>Ctrl+Shift+F</kbd> 全文搜索
+              </span>
+              <span>
+                <kbd>⌘G</kbd> / <kbd>Ctrl+G</kbd> 关系图谱
               </span>
             </div>
           </div>

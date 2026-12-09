@@ -33,6 +33,33 @@ export interface BacklinkItem {
   kind: NoteLinkKind
 }
 
+export type GraphNodeKind = 'note' | 'unresolved' | 'tag'
+
+export type GraphEdgeKind = NoteLinkKind | 'tag'
+
+export interface GraphNodeItem {
+  id: string
+  label: string
+  kind: GraphNodeKind
+  group: string
+  degree: number
+}
+
+export interface GraphEdgeItem {
+  source: string
+  target: string
+  kind: GraphEdgeKind
+}
+
+export interface VaultGraphPayload {
+  nodes: GraphNodeItem[]
+  edges: GraphEdgeItem[]
+}
+
+export type FetchGraphResult =
+  | { status: 'ok'; graph: VaultGraphPayload; etag: string | null }
+  | { status: 'not-modified' }
+
 export interface SearchHitItem {
   path: string
   line?: number
@@ -187,20 +214,29 @@ export function buildNoteUrl(notePath: string, tag?: string | null, headingId?: 
   return `/?${params.toString()}${hash}`
 }
 
-/**
- * 构造携带标签筛选的地址：`/?tag=xxx`，可同时保留当前笔记的 `?note=` 与标题锚点 `#heading`。
+/** 构造全局图谱地址：`/?view=graph`（保留已有 tag 查询参数由调用方决定） */
+export function buildGraphUrl(tag?: string | null): string {
+  const params = new URLSearchParams()
+  params.set('view', 'graph')
+  if (tag) params.set('tag', tag)
+  return `/?${params.toString()}`
+}
+
+/** 构造携带标签筛选的地址：`/?tag=xxx`，可同时保留当前笔记的 `?note=` 与标题锚点 `#heading` 或 `?view=graph`。
  * 保留锚点是为了不让用户在笔记里读到一半、点了个标签就丢掉落点。
  */
 export function buildTagUrl(
   tag: string | null,
   notePath?: string | null,
   headingId?: string | null,
+  view?: 'graph' | null,
 ): string {
   const params = new URLSearchParams()
-  if (notePath) params.set('note', notePath)
+  if (view === 'graph') params.set('view', 'graph')
+  else if (notePath) params.set('note', notePath)
   if (tag) params.set('tag', tag)
   const query = params.toString()
-  const hash = headingId ? `#${encodeURIComponent(headingId)}` : ''
+  const hash = view === 'graph' || !headingId ? '' : `#${encodeURIComponent(headingId)}`
   return `${query ? `/?${query}` : '/'}${hash}`
 }
 
@@ -246,6 +282,18 @@ export async function fetchBacklinks(path: string): Promise<BacklinkItem[]> {
   if (!res.ok) throw new Error(`加载反向链接失败 (${res.status})`)
   const data = (await res.json()) as { backlinks: BacklinkItem[] }
   return data.backlinks
+}
+
+export async function fetchGraph(etag?: string): Promise<FetchGraphResult> {
+  const headers: Record<string, string> = {}
+  if (etag) headers['If-None-Match'] = `"${etag}"`
+  const res = await fetch('/api/graph', { headers, cache: 'no-store' })
+  if (res.status === 304) return { status: 'not-modified' }
+  if (!res.ok) throw new Error(`加载关系图谱失败 (${res.status})`)
+  const graph = (await res.json()) as VaultGraphPayload
+  const rawEtag = res.headers.get('etag')
+  const cleanedEtag = rawEtag ? rawEtag.replace(/^W\//i, '').replace(/^"(.*)"$/, '$1') : null
+  return { status: 'ok', graph, etag: cleanedEtag }
 }
 
 export async function searchVault(opts: {
