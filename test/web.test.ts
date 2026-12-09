@@ -46,6 +46,7 @@ async function withWebServer(
     root: sb.vault,
     snapshots: sb.snapshots,
     port: 0,
+    audit: false,
     webDir: web ? web.dir : extra.webDir,
     ...extra,
   })

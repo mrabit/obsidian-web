@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+import type { AuditClientInfo, AuditLogger } from './audit.ts'
 import { findBacklinks } from './backlinks.ts'
 import {
   VALID_YAML_KEY_RE,
@@ -419,9 +420,42 @@ function toolsFor(ctx: VaultCtx): ToolEntry[] {
   ]
 }
 
-export const TOOL_COUNT = toolsFor({ root: '', snapshots: '' }).length
+const TOOL_LIST_META = toolsFor({ root: '', snapshots: '' })
+const TOOL_KINDS = new Map<string, ToolKind>(TOOL_LIST_META.map((t) => [t.name, t.kind]))
 
-export function createServer(ctx: VaultCtx): McpServer {
+export const TOOL_COUNT = TOOL_LIST_META.length
+
+export function toolKindOf(name: string): ToolKind | undefined {
+  return TOOL_KINDS.get(name)
+}
+
+export interface CreateServerOptions {
+  audit?: AuditLogger
+  client?: AuditClientInfo
+  /**
+   * 内部回调：在工具 handler 入口处立即触发（位于 await tool.run 之前），
+   * 按 JSON-RPC requestId 通知 HTTP 层该调用已进入正常执行路径，
+   * 避免异步中途断连或 batch 同名混合调用时触发误报补记。
+   */
+  onToolEntered?: (toolName: string, requestId: string | number) => void
+}
+
+/**
+ * 合并连接级客户端标识与 MCP clientInfo。
+ * 注意：无状态 Streamable HTTP 模式下每个请求新建独立 McpServer，tools/call 未经历 initialize，
+ * getClientVersion() 返回 undefined，因此 clientName/clientVersion 仅在有状态传输（如 InMemoryTransport）有值。
+ */
+function mergeClientInfo(server: McpServer, base?: AuditClientInfo): AuditClientInfo | undefined {
+  const ver = server.server.getClientVersion()
+  if (!base && !ver) return undefined
+  return {
+    ...base,
+    ...(ver?.name ? { clientName: ver.name } : {}),
+    ...(ver?.version ? { clientVersion: ver.version } : {}),
+  }
+}
+
+export function createServer(ctx: VaultCtx, options?: CreateServerOptions): McpServer {
   const server = new McpServer(
     { name: 'obsidian-web', version: VERSION },
     {
@@ -444,10 +478,32 @@ export function createServer(ctx: VaultCtx): McpServer {
           destructiveHint: tool.kind === 'destructive',
         },
       },
-      async (args) => {
+      async (args, extra) => {
+        options?.onToolEntered?.(tool.name, extra.requestId)
+        const start = performance.now()
+        const typedArgs = args as Record<string, unknown>
         try {
-          return ok(await tool.run(args as Record<string, unknown>))
+          const result = await tool.run(typedArgs)
+          options?.audit?.logToolCall({
+            tool: tool.name,
+            kind: tool.kind,
+            args: typedArgs,
+            result,
+            ok: true,
+            durationMs: performance.now() - start,
+            client: mergeClientInfo(server, options.client),
+          })
+          return ok(result)
         } catch (err) {
+          options?.audit?.logToolCall({
+            tool: tool.name,
+            kind: tool.kind,
+            args: typedArgs,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+            durationMs: performance.now() - start,
+            client: mergeClientInfo(server, options.client),
+          })
           return fail(err)
         }
       },

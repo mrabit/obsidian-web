@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { AUDIT_SUBDIR, type AuditRecord } from '../../src/audit.ts'
 import { makeSandbox } from '../helpers.ts'
 
 const DIST_ENTRY = fileURLToPath(new URL('../../dist/index.js', import.meta.url))
@@ -13,7 +14,14 @@ const PKG_VERSION: string = JSON.parse(
   readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
 ).version
 
-const SERVER_ENV_KEYS = ['VAULT_PATH', 'SNAPSHOT_DIR', 'HOST', 'PORT', 'AUTH_TOKEN'] as const
+const SERVER_ENV_KEYS = [
+  'VAULT_PATH',
+  'SNAPSHOT_DIR',
+  'HOST',
+  'PORT',
+  'AUTH_TOKEN',
+  'AUDIT_RETENTION_DAYS',
+] as const
 
 function buildChildEnv(overrides: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env }
@@ -24,6 +32,7 @@ function buildChildEnv(overrides: Record<string, string>): NodeJS.ProcessEnv {
 interface RunningProcess {
   child: ChildProcess
   baseUrl: string
+  getStdout: () => string
   stop: () => Promise<number | null>
 }
 
@@ -104,7 +113,7 @@ function startDistServer(env: Record<string, string>): Promise<RunningProcess> {
         })
         return stopPromise
       }
-      resolve({ child, baseUrl, stop })
+      resolve({ child, baseUrl, getStdout: () => stdout, stop })
     })
   })
 }
@@ -325,6 +334,41 @@ test('E2E: dist/index.js 完整工作流（鉴权、建读改搜、快照还原�
     // 4. SIGTERM 优雅退出，退出码为 0
     const exitCode = await proc.stop()
     assert.equal(exitCode, 0)
+
+    // 5. 验证审计日志已同步落盘到 SNAPSHOT_DIR/audit/ 并输出到 stdout，且不泄露正文和 token
+    const auditDir = join(sb.snapshots, AUDIT_SUBDIR)
+    const auditFiles = readdirSync(auditDir)
+    assert.equal(auditFiles.length, 1)
+    assert.match(auditFiles[0], /^\d{4}-\d{2}-\d{2}\.jsonl$/)
+
+    const auditRaw = readFileSync(join(auditDir, auditFiles[0]), 'utf8')
+    assert.equal(auditRaw.includes(token), false)
+    assert.equal(auditRaw.includes('服务监听端口 38472'), false)
+    assert.equal(auditRaw.includes('# 保留注释'), false)
+
+    const auditRecords = auditRaw
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as AuditRecord)
+    assert.ok(auditRecords.some((r) => r.event === 'auth_failed' && r.status === 401))
+    assert.ok(auditRecords.some((r) => r.event === 'tool_call' && r.tool === 'notes_write' && r.ok))
+    assert.ok(
+      auditRecords.some(
+        (r) =>
+          r.event === 'tool_call' &&
+          r.tool === 'notes_replace_lines' &&
+          typeof r.result?.snapshotId === 'string',
+      ),
+    )
+    assert.ok(
+      auditRecords.some((r) => r.event === 'tool_call' && r.tool === 'notes_delete' && r.ok),
+    )
+
+    // stdout 同样包含单行 JSON 审计记录且不泄露 token 与正文
+    const stdoutText = proc.getStdout()
+    assert.match(stdoutText, /"type":"mcp_audit"/)
+    assert.equal(stdoutText.includes(token), false)
+    assert.equal(stdoutText.includes('服务监听端口 38472'), false)
   } finally {
     await proc?.stop()
     sb.cleanup()

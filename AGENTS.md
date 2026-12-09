@@ -29,6 +29,7 @@ src/paths.ts    路径安全：拒绝绝对路径 / ../ 逃逸 / .obsidian .git 
 src/hash.ts     etag（内容 sha256 前 16 位；二进制附件用 etagOfBytes）
 src/version.ts  单一版本号来源（读 package.json）与运行时长
 src/atomic.ts   原子写入：同目录隐藏临时文件 + rename，失败不留半截文件
+src/audit.ts    MCP 审计日志：stdout 单行 NDJSON + 按北京时间落盘 SNAPSHOT_DIR/audit/YYYY-MM-DD.jsonl，白名单脱敏摘要与跨天自动清理
 src/snapshot.ts 写入前快照 + 回收站（都在 vault 之外）；preview() 只读预览快照内容
 src/search.ts   搜索模块：优先异步 ripgrep，无 rg 时自动回退纯 JS（含 ReDoS 防护）
 src/tags.ts     标签索引：合并 frontmatter tags/tag 与正文 #tag，按文件内容哈希 + 元数据增量缓存（同步 IO），父标签按 Obsidian 语义展开子标签
@@ -40,9 +41,9 @@ src/vault.ts    纯函数式 vault 操作，所有守卫、YAML AST frontmatter 
 src/trash.ts    回收站列举与还原（还原触发 onChange）
 src/events.ts   进程内 Vault 变更广播中心（VaultChangeHub）：MCP 即时推送 + 有 SSE 连接时按需轮询兜底 + 25s ping 心跳
 src/web.ts      纯只读 Web 静态服务、/api/notes、/api/note（If-None-Match 304）、/api/search、/api/tags、/api/asset（附件白名单 + etag）、/api/backlinks、/api/graph（If-None-Match 304）、/api/events（SSE）
-src/mcp.ts      MCP 工具注册（17 个工具）
-src/http.ts     无状态 Streamable HTTP（POST /mcp + GET /healthz + 只读 Web/SSE），包装 server.close() 防 SSE 挂起
-src/config.ts   环境变量解析与启动守卫（pathsOverlap / PORT / AUTH_TOKEN）
+src/mcp.ts      MCP 工具注册（17 个工具）与工具调用审计记录
+src/http.ts     无状态 Streamable HTTP（POST /mcp + GET /healthz + 只读 Web/SSE），含 /mcp 异常与 SDK 拦截兜底审计，包装 server.close() 防 SSE 挂起
+src/config.ts   环境变量解析与启动守卫（pathsOverlap / PORT / AUTH_TOKEN / AUDIT_RETENTION_DAYS）
 src/index.ts    服务入口
 web/            Web 预览器源码（Vite + React + TS + marked + highlight.js + DOMPurify），构建时打包进 dist/web/
 ```
@@ -75,21 +76,22 @@ web/            Web 预览器源码（Vite + React + TS + marked + highlight.js 
 
 id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它为准**，文件 mtime 只作同一秒内的细分依据。因为 mtime 是文件系统属性，会被备份回灌、`cp` 之类改写；id 是创建时写死的，外部动不了。快照的年龄（`prune` 的 N 天）也按 id 判定。
 
-快照清理分两层，无后台任务，都在调用路径上同步完成：**写时按路径截断**到最近 30 份（兜底，不需要任何配置，只作用于当前写的这一篇，不回报；落盘成功后才执行，写入失败不消耗撤销历史；`restore` 时保住被还原的那一份，不自我截断）；**`notes_snapshots_prune`** 按天数删更旧的（显式、可回报被删 id，传 `path` 只清理这一篇，不传则全局）。`trash/` 是 `root` 下的子目录，两层都碰不到它。
+快照清理分两层，无后台任务，都在调用路径上同步完成：**写时按路径截断**到最近 30 份（兜底，不需要任何配置，只作用于当前写的这一篇，不回报；落盘成功后才执行，写入失败不消耗撤销历史；`restore` 时保住被还原的那一份，不自我截断）；**`notes_snapshots_prune`** 按天数删更旧的（显式、可回报被删 id，传 `path` 只清理这一篇，不传则全局）。`trash/` 与 `audit/` 是 `root` 下的子目录，两层都碰不到它们。
 
 两类「不该崩」的边界：frontmatter 仅使用纯 YAML 解析器（`yaml`，绝不执行 `---js` 等代码引擎），YAML 损坏时 `readNote` 降级为 `{}` 并把原文照常返回（否则带 etag 的写入会让这篇笔记永久锁死），而 `patchFrontmatter` 遇坏 YAML 会拒绝修改以防破坏原文件；`list()` 跳过 readdir 与 stat 之间消失的快照（并发删除、悬空软链），不让一条竞态拖垮所有快照工具；HTTP 的请求行是 `//` 这类非法 target 时返回 400 而不是让 `new URL()` 抛成 unhandledRejection 杀掉进程。
 
 ## 配置
 
-| 环境变量       | 默认值       | 说明                                                                           |
-| -------------- | ------------ | ------------------------------------------------------------------------------ |
-| `VAULT_PATH`   | `/vault`     | vault 根目录，不存在则启动失败                                                 |
-| `SNAPSHOT_DIR` | `/snapshots` | 快照与回收站目录，**必须在 vault 之外**                                        |
-| `PORT`         | `3000`       | 监听端口                                                                       |
-| `HOST`         | `0.0.0.0`    | 监听地址                                                                       |
-| `AUTH_TOKEN`   | 无           | 设置后 `/mcp` 必须带 `Authorization: Bearer <token>`；不设则**完全不校验身份** |
+| 环境变量               | 默认值       | 说明                                                                                                |
+| ---------------------- | ------------ | --------------------------------------------------------------------------------------------------- |
+| `VAULT_PATH`           | `/vault`     | vault 根目录，不存在则启动失败                                                                      |
+| `SNAPSHOT_DIR`         | `/snapshots` | 快照与回收站目录，**必须在 vault 之外**                                                             |
+| `PORT`                 | `3000`       | 监听端口                                                                                            |
+| `HOST`                 | `0.0.0.0`    | 监听地址                                                                                            |
+| `AUTH_TOKEN`           | 无           | 设置后 `/mcp` 必须带 `Authorization: Bearer <token>`；不设则**完全不校验身份**                      |
+| `AUDIT_RETENTION_DAYS` | `30`         | MCP 审计日志保留天数（`0–3650`），落盘于 `SNAPSHOT_DIR/audit/YYYY-MM-DD.jsonl`；`0` 表示仅写 stdout |
 
-`VAULT_PATH` 与 `SNAPSHOT_DIR` 在 `docker-compose.yml` 和 Dockerfile 的 `ENV` 中均有给定；`PORT` 仅在 Dockerfile 的 `ENV` 中设为 `3000`（compose 通过 `ports` 映射宿主机 `:38472` 到容器 `:3000`）；`HOST` 两处都没设，走 `src/config.ts` 里的默认值 `0.0.0.0`，要改得往 compose 里加 `environment`。**`.env` 只影响 compose 变量插值**：`AUTH_TOKEN`（见 `.env.example`）和 `VAULT_HOST_PATH`（宿主 vault 路径，`${VAULT_HOST_PATH:-...}` 的默认值写在 compose 里）。要改容器内的 vault 路径或端口，改 compose 文件。
+`VAULT_PATH` 与 `SNAPSHOT_DIR` 在 `docker-compose.yml` 和 Dockerfile 的 `ENV` 中均有给定；`PORT` 仅在 Dockerfile 的 `ENV` 中设为 `3000`（compose 通过 `ports` 映射宿主机 `:38472` 到容器 `:3000`）；`HOST` 两处都没设，走 `src/config.ts` 里的默认值 `0.0.0.0`，要改得往 compose 里加 `environment`。**`.env` 只影响 compose 变量插值**：`AUTH_TOKEN`、`VAULT_HOST_PATH`（宿主 vault 路径，`${VAULT_HOST_PATH:-...}` 的默认值写在 compose 里）和 `AUDIT_RETENTION_DAYS`（留空默认 30，见 `.env.example`）。要改容器内的 vault 路径或端口，改 compose 文件。
 
 ## 工具清单
 

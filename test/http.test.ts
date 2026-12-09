@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { readdirSync, readFileSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import type { Server } from 'node:http'
+import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { AUDIT_SUBDIR, type AuditRecord } from '../src/audit.ts'
 import { startHttpServer, type HttpOptions } from '../src/http.ts'
 import { makeSandbox, type Sandbox } from './helpers.ts'
 
-type ExtraServerOpts = Pick<HttpOptions, 'authToken' | 'maxBodyBytes'>
+type ExtraServerOpts = Pick<HttpOptions, 'authToken' | 'maxBodyBytes' | 'audit'>
 
 /**
  * 断言失败时也要关掉监听，否则 node:test 会等不到进程退出。
@@ -18,7 +21,13 @@ async function withServer(
   extra: ExtraServerOpts = {},
 ): Promise<void> {
   const sb = makeSandbox()
-  const srv = await startHttpServer({ root: sb.vault, snapshots: sb.snapshots, port: 0, ...extra })
+  const srv = await startHttpServer({
+    root: sb.vault,
+    snapshots: sb.snapshots,
+    port: 0,
+    audit: false,
+    ...extra,
+  })
   const { port } = srv.address() as AddressInfo
   try {
     await fn({ url: `http://127.0.0.1:${port}`, srv, sb })
@@ -299,5 +308,253 @@ test('超大请求体（含 Content-Length 与分块 chunked）均返回 413 Pay
       assert.match(chunkedRaw, /HTTP\/1\.1 413/)
     },
     { maxBodyBytes: 256 },
+  )
+})
+
+test('HTTP 审计日志落盘记录工具调用、参数校验失败、未知工具与 401/405/400/413 且绝不泄漏 token 与正文', async () => {
+  await withServer(
+    async ({ url, sb }) => {
+      sb.write('secret.md', 'TOP_SECRET_NOTE_BODY\n')
+
+      // 1. 401 鉴权失败（带错误 token 与 X-Forwarded-For / User-Agent）
+      const unauth = await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer WRONG-SECRET-TOKEN',
+          'x-forwarded-for': '198.51.100.42',
+          'user-agent': 'AuditProbe/1.0',
+        },
+        body: '{}',
+      })
+      assert.equal(unauth.status, 401)
+
+      // 2. 405 方法不允许
+      const getMcp = await fetch(`${url}/mcp`, {
+        method: 'GET',
+        headers: { authorization: 'Bearer audit-token-xyz' },
+      })
+      assert.equal(getMcp.status, 405)
+
+      // 3. 400 非法 JSON
+      const badJson = await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer audit-token-xyz',
+        },
+        body: '{broken',
+      })
+      assert.equal(badJson.status, 400)
+
+      // 4. 413 超大包
+      const tooLarge = await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer audit-token-xyz',
+        },
+        body: JSON.stringify({ data: 'x'.repeat(600) }),
+      })
+      assert.equal(tooLarge.status, 413)
+
+      // 5. 合法工具调用 + Zod 校验失败 + 未知工具名
+      const client = new Client({ name: 'http-audit-client', version: '0.1.0' })
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(`${url}/mcp/`), {
+          requestInit: { headers: { Authorization: 'Bearer audit-token-xyz' } },
+        }),
+      )
+      try {
+        await client.callTool({ name: 'notes_read', arguments: { path: 'secret.md' } })
+        const invalidArgs = await client.callTool({
+          name: 'notes_write',
+          arguments: { path: 'secret.md', content: 'SECRET_WRITE_CONTENT' }, // 缺必填 mode
+        })
+        assert.equal(invalidArgs.isError, true)
+        const unknownTool = await client.callTool({
+          name: 'notes_nonexistent',
+          arguments: { secret: 'SECRET_UNKNOWN_ARG' },
+        })
+        assert.equal(unknownTool.isError, true)
+      } finally {
+        await client.close()
+      }
+
+      const auditDir = join(sb.snapshots, AUDIT_SUBDIR)
+      const files = readdirSync(auditDir)
+      assert.equal(files.length, 1)
+      assert.match(files[0], /^\d{4}-\d{2}-\d{2}\.jsonl$/)
+
+      const raw = readFileSync(join(auditDir, files[0]), 'utf8')
+      // 绝不泄露任何 token 或笔记正文
+      assert.equal(raw.includes('audit-token-xyz'), false)
+      assert.equal(raw.includes('WRONG-SECRET-TOKEN'), false)
+      assert.equal(raw.includes('TOP_SECRET_NOTE_BODY'), false)
+      assert.equal(raw.includes('SECRET_WRITE_CONTENT'), false)
+      assert.equal(raw.includes('SECRET_UNKNOWN_ARG'), false)
+
+      const records = raw
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as AuditRecord)
+
+      const authFail = records.find((r) => r.event === 'auth_failed')
+      assert.ok(authFail)
+      assert.equal(authFail.status, 401)
+      assert.equal(authFail.client?.forwardedFor, '198.51.100.42')
+      assert.equal(authFail.client?.userAgent, 'AuditProbe/1.0')
+
+      assert.ok(records.some((r) => r.event === 'method_not_allowed' && r.status === 405))
+      assert.ok(records.some((r) => r.event === 'bad_request' && r.status === 400))
+      assert.ok(records.some((r) => r.event === 'payload_too_large' && r.status === 413))
+
+      const readRec = records.find((r) => r.event === 'tool_call' && r.tool === 'notes_read')
+      assert.ok(readRec)
+      assert.equal(readRec.ok, true)
+      assert.equal(readRec.args?.path, 'secret.md')
+
+      const badWrite = records.find((r) => r.event === 'tool_call' && r.tool === 'notes_write')
+      assert.ok(badWrite)
+      assert.equal(badWrite.ok, false)
+      assert.equal(badWrite.kind, 'destructive')
+      assert.equal(badWrite.args?.contentLen, 'SECRET_WRITE_CONTENT'.length)
+      assert.match(badWrite.error ?? '', /参数校验失败/)
+
+      const unknownRec = records.find(
+        (r) => r.event === 'tool_call' && r.tool === 'notes_nonexistent',
+      )
+      assert.ok(unknownRec)
+      assert.equal(unknownRec.ok, false)
+      assert.deepEqual(unknownRec.args, { argKeys: ['secret'] })
+      assert.match(unknownRec.error ?? '', /未知工具/)
+    },
+    { authToken: 'audit-token-xyz', maxBodyBytes: 512, audit: undefined },
+  )
+})
+
+test('HTTP 审计正确分流 406/415/空包 400/非法 JSON-RPC，且 batch 同名工具混合成功失败不错配', async () => {
+  await withServer(
+    async ({ url, sb }) => {
+      // 1. 缺 Accept 头（406）但 body 是 tools/call -> 应记 http_error 406，绝不误报 tool_call 参数校验失败
+      const notAcceptable = await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'notes_read', arguments: { path: 'a.md' } },
+        }),
+      })
+      assert.equal(notAcceptable.status, 406)
+
+      // 2. 错误 Content-Type（415）
+      const unsupportedMedia = await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'text/plain',
+          accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'notes_read', arguments: { path: 'a.md' } },
+        }),
+      })
+      assert.equal(unsupportedMedia.status, 415)
+
+      // 3. 空请求体（400）与非法 JSON-RPC 对象 {}（400）
+      const emptyBody = await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: '',
+      })
+      assert.equal(emptyBody.status, 400)
+
+      const invalidRpc = await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: '{}',
+      })
+      assert.equal(invalidRpc.status, 400)
+
+      // 4. JSON-RPC batch：同为 notes_write，第 1 条缺 mode 被 SDK 拒绝，第 2 条合法创建成功；
+      //    外加缺 params.name 的畸形 tools/call 应归类为参数校验失败而非未知工具
+      const batchRes = await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify([
+          {
+            jsonrpc: '2.0',
+            id: 101,
+            method: 'tools/call',
+            params: { name: 'notes_write', arguments: { path: 'bad.md', content: 'x' } },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 102,
+            method: 'tools/call',
+            params: {
+              name: 'notes_write',
+              arguments: { path: 'good.md', content: '# ok\n', mode: 'create' },
+            },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 103,
+            method: 'tools/call',
+            params: { arguments: { path: 'x.md' } },
+          },
+        ]),
+      })
+      assert.equal(batchRes.status, 200)
+      await batchRes.text()
+
+      const auditDir = join(sb.snapshots, AUDIT_SUBDIR)
+      const [file] = readdirSync(auditDir)
+      const records = readFileSync(join(auditDir, file), 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as AuditRecord)
+
+      // 406 / 415 / 两个 400 均记 HTTP 错误，不产生任何误报的 notes_read tool_call
+      assert.equal(
+        records.some((r) => r.event === 'tool_call' && r.tool === 'notes_read'),
+        false,
+      )
+      assert.ok(records.some((r) => r.event === 'http_error' && r.status === 406))
+      assert.ok(records.some((r) => r.event === 'http_error' && r.status === 415))
+      assert.equal(records.filter((r) => r.event === 'bad_request' && r.status === 400).length, 2)
+
+      // batch 两条 notes_write 各自归因准确：bad.md 失败、good.md 成功，且总共只有 2 条
+      const writes = records.filter((r) => r.event === 'tool_call' && r.tool === 'notes_write')
+      assert.equal(writes.length, 2)
+      const badRec = writes.find((r) => r.args?.path === 'bad.md')
+      const goodRec = writes.find((r) => r.args?.path === 'good.md')
+      assert.ok(badRec)
+      assert.equal(badRec.ok, false)
+      assert.match(badRec.error ?? '', /参数校验失败/)
+      assert.ok(goodRec)
+      assert.equal(goodRec.ok, true)
+      assert.equal(goodRec.result?.path, 'good.md')
+
+      // 缺 params.name 归类为参数校验失败
+      const invalidNameRec = records.find((r) => r.event === 'tool_call' && r.tool === '<invalid>')
+      assert.ok(invalidNameRec)
+      assert.equal(invalidNameRec.ok, false)
+      assert.match(invalidNameRec.error ?? '', /参数校验失败/)
+    },
+    { audit: undefined },
   )
 })

@@ -29,10 +29,38 @@ test('parseConfig 校验 PORT、AUTH_TOKEN 与目录重叠守卫', () => {
       PORT: '38472',
       HOST: '127.0.0.1',
       AUTH_TOKEN: 'secret-token',
+      AUDIT_RETENTION_DAYS: '14',
     })
     assert.equal(ok.port, 38472)
     assert.equal(ok.host, '127.0.0.1')
     assert.equal(ok.authToken, 'secret-token')
+    assert.equal(ok.auditRetentionDays, 14)
+
+    // AUDIT_RETENTION_DAYS 默认 30，支持 0 关闭落盘，拒绝负数/小数/超上限/非数字
+    assert.equal(
+      parseConfig({ VAULT_PATH: sb.vault, SNAPSHOT_DIR: sb.snapshots }).auditRetentionDays,
+      30,
+    )
+    assert.equal(
+      parseConfig({
+        VAULT_PATH: sb.vault,
+        SNAPSHOT_DIR: sb.snapshots,
+        AUDIT_RETENTION_DAYS: '0',
+      }).auditRetentionDays,
+      0,
+    )
+    for (const badDays of ['   ', '-1', '3651', '7.5', '1e2', 'abc']) {
+      assert.throws(
+        () =>
+          parseConfig({
+            VAULT_PATH: sb.vault,
+            SNAPSHOT_DIR: sb.snapshots,
+            AUDIT_RETENTION_DAYS: badDays,
+          }),
+        ConfigError,
+        `AUDIT_RETENTION_DAYS=${JSON.stringify(badDays)}`,
+      )
+    }
 
     // 空白 PORT 不得静默变成 0
     for (const badPort of ['   ', '-1', '70000', '3000.5', '1e3', 'abc']) {

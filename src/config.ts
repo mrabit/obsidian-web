@@ -1,5 +1,6 @@
 import { existsSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { DEFAULT_AUDIT_RETENTION_DAYS, MAX_AUDIT_RETENTION_DAYS } from './audit.ts'
 
 export interface AppConfig {
   vaultRoot: string
@@ -7,6 +8,7 @@ export interface AppConfig {
   port: number
   host: string
   authToken?: string
+  auditRetentionDays: number
 }
 
 export class ConfigError extends Error {
@@ -55,9 +57,22 @@ export function parseConfig(source: NodeJS.ProcessEnv = process.env): AppConfig 
   const host = env(source, 'HOST', '0.0.0.0')
   const rawAuthToken = source.AUTH_TOKEN
   const authToken = rawAuthToken || undefined
+  const auditDaysRaw = env(source, 'AUDIT_RETENTION_DAYS', String(DEFAULT_AUDIT_RETENTION_DAYS))
+  const auditDaysTrimmed = auditDaysRaw.trim()
+  const auditRetentionDays = /^\d+$/.test(auditDaysTrimmed) ? Number(auditDaysTrimmed) : Number.NaN
 
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new ConfigError(`非法端口 PORT=${portRaw}`)
+  }
+
+  if (
+    !Number.isInteger(auditRetentionDays) ||
+    auditRetentionDays < 0 ||
+    auditRetentionDays > MAX_AUDIT_RETENTION_DAYS
+  ) {
+    throw new ConfigError(
+      `非法审计保留天数 AUDIT_RETENTION_DAYS=${auditDaysRaw}（须为 0-${MAX_AUDIT_RETENTION_DAYS} 的整数）`,
+    )
   }
 
   if (!existsSync(vaultRoot) || !statSync(vaultRoot).isDirectory()) {
@@ -79,5 +94,5 @@ export function parseConfig(source: NodeJS.ProcessEnv = process.env): AppConfig 
     }
   }
 
-  return { vaultRoot, snapshots, port, host, authToken }
+  return { vaultRoot, snapshots, port, host, authToken, auditRetentionDays }
 }

@@ -1,9 +1,16 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { createServer as createHttpServer, type IncomingMessage, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { join } from 'node:path'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import {
+  AUDIT_SUBDIR,
+  AuditLogger,
+  DEFAULT_AUDIT_RETENTION_DAYS,
+  type AuditClientInfo,
+} from './audit.ts'
 import { VaultChangeHub } from './events.ts'
-import { TOOL_COUNT, createServer } from './mcp.ts'
+import { TOOL_COUNT, createServer, toolKindOf } from './mcp.ts'
 import { VERSION, uptimeSeconds } from './version.ts'
 import type { VaultCtx } from './vault.ts'
 import { handleWebRequest } from './web.ts'
@@ -26,6 +33,74 @@ export interface HttpOptions extends VaultCtx {
   heartbeatIntervalMs?: number
   /** 最大并发 SSE 连接数，默认 50 */
   maxSseClients?: number
+  /** MCP 审计日志实例；传 false 禁用；缺省时自动写入 stdout 并落盘到 SNAPSHOT_DIR/audit/ */
+  audit?: AuditLogger | false
+  /** 审计日志保留天数（未传 audit 实例时生效），默认 30；0 表示仅输出 stdout */
+  auditRetentionDays?: number
+}
+
+interface PendingToolCall {
+  requestId: string | number
+  name: string
+  args?: Record<string, unknown>
+}
+
+function isJsonRpcId(v: unknown): v is string | number {
+  return typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v))
+}
+
+function httpErrorReason(status: number): string {
+  switch (status) {
+    case 400:
+      return 'invalid MCP request'
+    case 405:
+      return 'method not allowed'
+    case 406:
+      return 'not acceptable'
+    case 415:
+      return 'unsupported media type'
+    default:
+      return `HTTP ${status}`
+  }
+}
+
+function extractClientContext(req: IncomingMessage): AuditClientInfo {
+  const ip = req.socket.remoteAddress || undefined
+  const rawXff = req.headers['x-forwarded-for']
+  const forwardedFor = (Array.isArray(rawXff) ? rawXff[0] : rawXff)?.trim() || undefined
+  const rawUa = req.headers['user-agent']
+  const userAgent = (Array.isArray(rawUa) ? rawUa[0] : rawUa)?.trim() || undefined
+  return {
+    ...(ip ? { ip } : {}),
+    ...(forwardedFor ? { forwardedFor } : {}),
+    ...(userAgent ? { userAgent } : {}),
+  }
+}
+
+/**
+ * 提取有效 JSON-RPC 2.0 Request（含 jsonrpc="2.0" 与非空 id）里的 tools/call 列表，
+ * 用于兜底审计被 SDK 在进入 handler 前拦截（Zod 校验失败或未知工具）的调用。
+ */
+function extractPendingToolCalls(body: unknown): PendingToolCall[] {
+  const items = Array.isArray(body) ? body : [body]
+  const out: PendingToolCall[] = []
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue
+    const rpc = item as Record<string, unknown>
+    if (rpc.jsonrpc !== '2.0' || !isJsonRpcId(rpc.id) || rpc.method !== 'tools/call') continue
+    const params =
+      rpc.params && typeof rpc.params === 'object' && !Array.isArray(rpc.params)
+        ? (rpc.params as Record<string, unknown>)
+        : undefined
+    const name =
+      typeof params?.name === 'string' && params.name.length > 0 ? params.name : '<invalid>'
+    const args =
+      params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+        ? (params.arguments as Record<string, unknown>)
+        : undefined
+    out.push({ requestId: rpc.id, name, args })
+  }
+  return out
 }
 
 class PayloadTooLargeError extends Error {
@@ -69,6 +144,15 @@ async function readBody(req: IncomingMessage, maxBytes: number): Promise<string>
  */
 export async function startHttpServer(opts: HttpOptions): Promise<Server> {
   const maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
+  const audit =
+    opts.audit === false
+      ? undefined
+      : (opts.audit ??
+        new AuditLogger({
+          dir: join(opts.snapshots, AUDIT_SUBDIR),
+          retentionDays: opts.auditRetentionDays ?? DEFAULT_AUDIT_RETENTION_DAYS,
+          stdout: true,
+        }))
   const hub = new VaultChangeHub({
     root: opts.root,
     snapshots: opts.snapshots,
@@ -87,6 +171,8 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
 
   const server = createHttpServer((req, res) => {
     void (async () => {
+      let mcpAuditPath: string | undefined
+      let mcpAuditClient: AuditClientInfo | undefined
       try {
         // 请求行可能是 `//` 这类非法 target，new URL 会抛错；不能让它变成 unhandledRejection
         let url: URL
@@ -136,11 +222,23 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
           return
         }
 
+        const client = extractClientContext(req)
+        mcpAuditPath = pathname
+        mcpAuditClient = client
+
         if (opts.authToken) {
           // auth-scheme 按 RFC 7235 不区分大小写；对 token 摘要做定长比较
           const header = req.headers.authorization ?? ''
           const given = /^bearer\s+(.+)$/i.exec(header.trim())?.[1] ?? ''
           if (!tokenMatches(given, opts.authToken)) {
+            audit?.logHttpError({
+              event: 'auth_failed',
+              status: 401,
+              httpPath: pathname,
+              method: req.method,
+              client,
+              error: 'unauthorized',
+            })
             res.writeHead(401, {
               'content-type': 'application/json',
               'www-authenticate': 'Bearer realm="obsidian-web"',
@@ -151,6 +249,14 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
         }
 
         if (req.method !== 'POST') {
+          audit?.logHttpError({
+            event: 'method_not_allowed',
+            status: 405,
+            httpPath: pathname,
+            method: req.method,
+            client,
+            error: 'method not allowed',
+          })
           res.writeHead(405, { 'content-type': 'text/plain', allow: 'POST' })
           res.end('method not allowed')
           return
@@ -161,6 +267,14 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
           raw = await readBody(req, maxBodyBytes)
         } catch (err) {
           if (err instanceof PayloadTooLargeError) {
+            audit?.logHttpError({
+              event: 'payload_too_large',
+              status: 413,
+              httpPath: pathname,
+              method: req.method,
+              client,
+              error: err.message,
+            })
             if (!res.headersSent && !res.destroyed) {
               res.writeHead(413, {
                 'content-type': 'application/json',
@@ -173,6 +287,14 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
             req.resume()
             return
           }
+          audit?.logHttpError({
+            event: 'bad_request',
+            status: 400,
+            httpPath: pathname,
+            method: req.method,
+            client,
+            error: err instanceof Error ? err.message : 'request body read failed',
+          })
           // 客户端中途断连（TCP RST / aborted）直接安静收尾，不变成 unhandledRejection
           if (!res.headersSent && !res.destroyed) {
             res.writeHead(400, { 'content-type': 'text/plain' })
@@ -185,6 +307,14 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
         try {
           body = raw === '' ? undefined : JSON.parse(raw)
         } catch {
+          audit?.logHttpError({
+            event: 'bad_request',
+            status: 400,
+            httpPath: pathname,
+            method: req.method,
+            client,
+            error: 'JSON parse error',
+          })
           res.writeHead(400, { 'content-type': 'application/json' })
           res.end(
             JSON.stringify({
@@ -196,8 +326,19 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
           return
         }
 
+        const pendingCalls = audit ? extractPendingToolCalls(body) : []
+        const callStart = performance.now()
         // 只把 VaultCtx 传给 MCP 层，避免把 authToken 等 HTTP 凭证透传进工具上下文
-        const mcp = createServer(vaultCtx)
+        const mcp = createServer(vaultCtx, {
+          audit,
+          client,
+          onToolEntered: (toolName, requestId) => {
+            const idx = pendingCalls.findIndex(
+              (c) => c.requestId === requestId && c.name === toolName,
+            )
+            if (idx !== -1) pendingCalls.splice(idx, 1)
+          },
+        })
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
         res.on('close', () => {
           void transport.close()
@@ -206,8 +347,52 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
 
         await mcp.connect(transport)
         await transport.handleRequest(req, res, body)
+
+        if (audit) {
+          if (res.statusCode >= 400) {
+            // 传输层拒绝（如 406 缺 Accept、415 错误 Content-Type、400 空包或非法 JSON-RPC）记 HTTP 审计
+            audit.logHttpError({
+              event:
+                res.statusCode === 400
+                  ? 'bad_request'
+                  : res.statusCode === 405
+                    ? 'method_not_allowed'
+                    : 'http_error',
+              status: res.statusCode,
+              httpPath: pathname,
+              method: req.method,
+              client,
+              error: httpErrorReason(res.statusCode),
+            })
+          } else if (res.statusCode === 200 && res.writableEnded && pendingCalls.length > 0) {
+            // 仅当传输层完整返回 200 且调用未进入工具 handler 时，补记被 SDK 拦截的校验失败或未知工具
+            const durationMs = performance.now() - callStart
+            for (const missed of pendingCalls) {
+              const kind = toolKindOf(missed.name)
+              audit.logToolCall({
+                tool: missed.name,
+                kind,
+                args: missed.args,
+                ok: false,
+                durationMs,
+                client,
+                error: missed.name === '<invalid>' || kind ? '参数校验失败' : '未知工具',
+              })
+            }
+          }
+        }
       } catch (err) {
         console.error('[obsidian-web] unhandled error:', err)
+        if (audit && mcpAuditPath) {
+          audit.logHttpError({
+            event: 'http_error',
+            status: 500,
+            httpPath: mcpAuditPath,
+            method: req.method,
+            client: mcpAuditClient,
+            error: err instanceof Error ? err.message : 'Internal error',
+          })
+        }
         if (!res.headersSent && !res.destroyed) {
           res.writeHead(500, { 'content-type': 'application/json' })
           res.end(
