@@ -184,6 +184,82 @@ test('超长 tool 名、字符串参数与超量键名数组均按上限截断�
   assert.ok((rec.tool?.length ?? 0) <= 81)
   assert.equal((rec.args?.argKeys as string[]).length, 50)
   assert.equal(out[0].includes('HIDDEN_TAIL_SECRET'), false)
+
+  // HTTP 4xx detail 白名单清洗与超长截断
+  const httpRec = logger.logHttpError({
+    event: 'bad_request',
+    status: 400,
+    httpPath: '/mcp/',
+    method: 'POST',
+    error: 'Parse error: Invalid JSON-RPC message',
+    detail: {
+      rpcMethod: 'm'.repeat(200) + 'TAIL_SECRET',
+      bodyBytes: 42,
+      bodyKind: 'object',
+      protocolVersion: '2099-01-01-' + 'v'.repeat(80),
+      hasSessionId: true,
+      contentType: 'application/json; ' + 'c'.repeat(200),
+      accept: 'text/event-stream, ' + 'a'.repeat(200),
+    },
+  })
+  assert.ok((httpRec.detail?.rpcMethod?.length ?? 0) <= 121)
+  assert.equal(httpRec.detail?.rpcMethod?.includes('TAIL_SECRET'), false)
+  assert.equal(httpRec.detail?.bodyBytes, 42)
+  assert.equal(httpRec.detail?.bodyKind, 'object')
+  assert.ok((httpRec.detail?.protocolVersion?.length ?? 0) <= 41)
+  assert.equal(httpRec.detail?.hasSessionId, true)
+  assert.ok((httpRec.detail?.contentType?.length ?? 0) <= 121)
+  assert.ok((httpRec.detail?.accept?.length ?? 0) <= 161)
+
+  const emptyDetailRec = logger.logHttpError({
+    event: 'method_not_allowed',
+    status: 405,
+    httpPath: '/mcp/',
+    method: 'GET',
+    error: 'method not allowed',
+    detail: {
+      hasSessionId: false,
+      bodyBytes: -1,
+    },
+  })
+  assert.equal(emptyDetailRec.detail, undefined)
+
+  // 运行期非法 bodyKind / NaN / Infinity / 多余非白名单键一律剥离，绝不泄漏到日志
+  const dirtyDetail = {
+    bodyBytes: Number.NaN,
+    bodyKind: 'malicious_kind',
+    secretLeak: 'SHOULD_NOT_APPEAR_IN_AUDIT',
+    authorization: 'Bearer SECRET_TOKEN',
+  } as unknown as Parameters<typeof logger.logHttpError>[0]['detail']
+  const dirtyRec = logger.logHttpError({
+    event: 'bad_request',
+    status: 400,
+    httpPath: '/mcp/',
+    method: 'POST',
+    error: 'bad request',
+    detail: dirtyDetail,
+  })
+  assert.equal(dirtyRec.detail, undefined)
+  const infDetail = {
+    bodyBytes: Number.POSITIVE_INFINITY,
+    rpcMethod: 'ping',
+    extraSecret: 'SHOULD_NOT_APPEAR_IN_AUDIT',
+  } as unknown as Parameters<typeof logger.logHttpError>[0]['detail']
+  const infRec = logger.logHttpError({
+    event: 'bad_request',
+    status: 400,
+    httpPath: '/mcp/',
+    method: 'POST',
+    error: 'bad request',
+    detail: infDetail,
+  })
+  assert.deepEqual(infRec.detail, { rpcMethod: 'ping' })
+  assert.equal(
+    out.some(
+      (line) => line.includes('SHOULD_NOT_APPEAR_IN_AUDIT') || line.includes('SECRET_TOKEN'),
+    ),
+    false,
+  )
 })
 
 test('AuditLogger 同时输出 stdout 与按天落盘 JSONL，并自动清理过期日志文件', () => {

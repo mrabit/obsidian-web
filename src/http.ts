@@ -7,7 +7,9 @@ import {
   AUDIT_SUBDIR,
   AuditLogger,
   DEFAULT_AUDIT_RETENTION_DAYS,
+  type AuditBodyKind,
   type AuditClientInfo,
+  type AuditHttpErrorDetail,
 } from './audit.ts'
 import { VaultChangeHub } from './events.ts'
 import { TOOL_COUNT, createServer, toolKindOf } from './mcp.ts'
@@ -64,17 +66,83 @@ function httpErrorReason(status: number): string {
   }
 }
 
+function firstHeader(req: IncomingMessage, name: string): string | undefined {
+  const raw = req.headers[name]
+  return (Array.isArray(raw) ? raw[0] : raw)?.trim() || undefined
+}
+
 function extractClientContext(req: IncomingMessage): AuditClientInfo {
   const ip = req.socket.remoteAddress || undefined
-  const rawXff = req.headers['x-forwarded-for']
-  const forwardedFor = (Array.isArray(rawXff) ? rawXff[0] : rawXff)?.trim() || undefined
-  const rawUa = req.headers['user-agent']
-  const userAgent = (Array.isArray(rawUa) ? rawUa[0] : rawUa)?.trim() || undefined
+  const forwardedFor = firstHeader(req, 'x-forwarded-for')
+  const userAgent = firstHeader(req, 'user-agent')
   return {
     ...(ip ? { ip } : {}),
     ...(forwardedFor ? { forwardedFor } : {}),
     ...(userAgent ? { userAgent } : {}),
   }
+}
+
+const MAX_SINGLE_RPC_METHOD_LEN = 48
+
+/**
+ * 提取 JSON-RPC 请求里的 method 名称（仅用于 4xx 协议拒绝诊断，绝不碰 params 内容）。
+ * 支持单条对象与 batch 数组（单条先截断防超长 method 掩盖同批后续 method，去重后最多保留前 10 个）。
+ */
+function extractRpcMethodSummary(body: unknown): string | undefined {
+  const items = Array.isArray(body) ? body.slice(0, 50) : [body]
+  const methods: string[] = []
+  const seen = new Set<string>()
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const method = (item as Record<string, unknown>).method
+    if (typeof method !== 'string') continue
+    const trimmed = method.trim()
+    if (!trimmed) continue
+    const bounded =
+      trimmed.length > MAX_SINGLE_RPC_METHOD_LEN
+        ? `${trimmed.slice(0, MAX_SINGLE_RPC_METHOD_LEN)}…`
+        : trimmed
+    if (seen.has(bounded)) continue
+    seen.add(bounded)
+    methods.push(bounded)
+    if (methods.length >= 10) break
+  }
+  return methods.length > 0 ? methods.join(', ') : undefined
+}
+
+function classifyBodyKind(raw: string, parsed: unknown): AuditBodyKind {
+  if (raw === '') return 'empty'
+  if (Array.isArray(parsed)) return 'array'
+  if (parsed !== null && typeof parsed === 'object') return 'object'
+  return 'primitive'
+}
+
+function buildHttpErrorDetail(
+  req: IncomingMessage,
+  opts: {
+    rpcMethod?: string
+    bodyBytes?: number
+    bodyKind?: AuditBodyKind
+    includeContentType?: boolean
+    includeAccept?: boolean
+  } = {},
+): AuditHttpErrorDetail | undefined {
+  const detail: AuditHttpErrorDetail = {}
+  if (opts.rpcMethod) detail.rpcMethod = opts.rpcMethod
+  if (opts.bodyBytes !== undefined) detail.bodyBytes = opts.bodyBytes
+  if (opts.bodyKind) detail.bodyKind = opts.bodyKind
+  const protocolVersion = firstHeader(req, 'mcp-protocol-version')
+  if (protocolVersion) detail.protocolVersion = protocolVersion
+  if (firstHeader(req, 'mcp-session-id')) detail.hasSessionId = true
+  if (opts.includeContentType) {
+    const contentType = firstHeader(req, 'content-type')
+    if (contentType) detail.contentType = contentType
+  }
+  if (opts.includeAccept) {
+    const accept = firstHeader(req, 'accept')
+    if (accept) detail.accept = accept
+  }
+  return Object.keys(detail).length > 0 ? detail : undefined
 }
 
 /**
@@ -254,6 +322,7 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
             status: 405,
             httpPath: pathname,
             method: req.method,
+            detail: buildHttpErrorDetail(req, { includeAccept: true }),
             client,
             error: 'method not allowed',
           })
@@ -272,6 +341,7 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
               status: 413,
               httpPath: pathname,
               method: req.method,
+              detail: buildHttpErrorDetail(req, { includeContentType: true }),
               client,
               error: err.message,
             })
@@ -292,6 +362,7 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
             status: 400,
             httpPath: pathname,
             method: req.method,
+            detail: buildHttpErrorDetail(req, { includeContentType: true }),
             client,
             error: err instanceof Error ? err.message : 'request body read failed',
           })
@@ -312,6 +383,11 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
             status: 400,
             httpPath: pathname,
             method: req.method,
+            detail: buildHttpErrorDetail(req, {
+              bodyBytes: Buffer.byteLength(raw, 'utf8'),
+              bodyKind: 'invalid_json',
+              includeContentType: true,
+            }),
             client,
             error: 'JSON parse error',
           })
@@ -340,6 +416,16 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
           },
         })
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
+        // 必须在 mcp.connect(transport) 之前挂 onerror：Protocol.connect 会读取并串联既有 onerror，
+        // 从而捕获 SDK 在 400/406/415 等路径上抛出的实际协议拒绝原因，同时保留上层错误链。
+        let transportError: string | undefined
+        if (audit) {
+          transport.onerror = (err) => {
+            if (transportError !== undefined) return
+            const msg = (err instanceof Error ? err.message : String(err)).trim()
+            if (msg) transportError = msg
+          }
+        }
         res.on('close', () => {
           void transport.close()
           void mcp.close()
@@ -350,7 +436,7 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
 
         if (audit) {
           if (res.statusCode >= 400) {
-            // 传输层拒绝（如 406 缺 Accept、415 错误 Content-Type、400 空包或非法 JSON-RPC）记 HTTP 审计
+            // 传输层拒绝（如 406 缺 Accept、415 错误 Content-Type、400 空包/非法 JSON-RPC/协议版本不支持）记 HTTP 审计
             audit.logHttpError({
               event:
                 res.statusCode === 400
@@ -361,8 +447,15 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
               status: res.statusCode,
               httpPath: pathname,
               method: req.method,
+              detail: buildHttpErrorDetail(req, {
+                rpcMethod: extractRpcMethodSummary(body),
+                bodyBytes: Buffer.byteLength(raw, 'utf8'),
+                bodyKind: classifyBodyKind(raw, body),
+                includeContentType: res.statusCode === 400 || res.statusCode === 415,
+                includeAccept: res.statusCode === 400 || res.statusCode === 406,
+              }),
               client,
-              error: httpErrorReason(res.statusCode),
+              error: transportError ?? httpErrorReason(res.statusCode),
             })
           } else if (res.statusCode === 200 && res.writableEnded && pendingCalls.length > 0) {
             // 仅当传输层完整返回 200 且调用未进入工具 handler 时，补记被 SDK 拦截的校验失败或未知工具

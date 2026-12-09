@@ -407,7 +407,9 @@ test('HTTP 审计日志落盘记录工具调用、参数校验失败、未知工
 
       assert.ok(records.some((r) => r.event === 'method_not_allowed' && r.status === 405))
       assert.ok(records.some((r) => r.event === 'bad_request' && r.status === 400))
-      assert.ok(records.some((r) => r.event === 'payload_too_large' && r.status === 413))
+      const rec413 = records.find((r) => r.event === 'payload_too_large' && r.status === 413)
+      assert.ok(rec413)
+      assert.equal(rec413.detail?.contentType, 'application/json')
 
       const readRec = records.find((r) => r.event === 'tool_call' && r.tool === 'notes_read')
       assert.ok(readRec)
@@ -436,10 +438,13 @@ test('HTTP 审计日志落盘记录工具调用、参数校验失败、未知工
 test('HTTP 审计正确分流 406/415/空包 400/非法 JSON-RPC，且 batch 同名工具混合成功失败不错配', async () => {
   await withServer(
     async ({ url, sb }) => {
-      // 1. 缺 Accept 头（406）但 body 是 tools/call -> 应记 http_error 406，绝不误报 tool_call 参数校验失败
+      // 1. 残缺 Accept 头（406）但 body 是 tools/call -> 应记 http_error 406 与 accept 头，绝不误报 tool_call 参数校验失败
       const notAcceptable = await fetch(`${url}/mcp`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: 1,
@@ -465,7 +470,7 @@ test('HTTP 审计正确分流 406/415/空包 400/非法 JSON-RPC，且 batch 同
       })
       assert.equal(unsupportedMedia.status, 415)
 
-      // 3. 空请求体（400）与非法 JSON-RPC 对象 {}（400）
+      // 3. 空请求体（400）、非法 JSON-RPC 对象 {}（400）、损坏 JSON（400）与不支持的协议版本（400）
       const emptyBody = await fetch(`${url}/mcp`, {
         method: 'POST',
         headers: {
@@ -485,6 +490,73 @@ test('HTTP 审计正确分流 406/415/空包 400/非法 JSON-RPC，且 batch 同
         body: '{}',
       })
       assert.equal(invalidRpc.status, 400)
+
+      const brokenJson = await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: '{BROKEN_SECRET_BODY',
+      })
+      assert.equal(brokenJson.status, 400)
+
+      // 3.1 非法 batch（400）：验证 array 形态、非对象/空白跳过、超长 method 单条截断不掩盖后续 method 与去重
+      const longMethod = 'custom/' + 'x'.repeat(80) + '_TAIL'
+      const invalidBatch = await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify([
+          null,
+          'not-an-object',
+          { method: '   ' },
+          { method: longMethod },
+          { method: 'tools/list' },
+          { method: 'tools/list' },
+        ]),
+      })
+      assert.equal(invalidBatch.status, 400)
+
+      // 3.2 primitive JSON（400）：验证 bodyKind='primitive' 与 bodyBytes
+      const primitiveBody = await fetch(`${url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: 'null',
+      })
+      assert.equal(primitiveBody.status, 400)
+
+      const unsupportedProto = await fetch(`${url}/mcp/`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'mcp-protocol-version': '2099-01-01',
+          'mcp-session-id': 'SENSITIVE_SESSION_ID_VALUE',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'notes_read', arguments: { path: 'SECRET_PARAM_PATH.md' } },
+        }),
+      })
+      assert.equal(unsupportedProto.status, 400)
+
+      // 3.5 GET /mcp/（405）带 Accept 与 Mcp-Session-Id：记录探测头但不泄露 session id 原值
+      const getSseProbe = await fetch(`${url}/mcp/`, {
+        method: 'GET',
+        headers: {
+          accept: 'text/event-stream',
+          'mcp-session-id': 'SENSITIVE_GET_SESSION_ID',
+        },
+      })
+      assert.equal(getSseProbe.status, 405)
 
       // 4. JSON-RPC batch：同为 notes_write，第 1 条缺 mode 被 SDK 拒绝，第 2 条合法创建成功；
       //    外加缺 params.name 的畸形 tools/call 应归类为参数校验失败而非未知工具
@@ -523,19 +595,77 @@ test('HTTP 审计正确分流 406/415/空包 400/非法 JSON-RPC，且 batch 同
 
       const auditDir = join(sb.snapshots, AUDIT_SUBDIR)
       const [file] = readdirSync(auditDir)
-      const records = readFileSync(join(auditDir, file), 'utf8')
+      const rawLog = readFileSync(join(auditDir, file), 'utf8')
+      const records = rawLog
         .trim()
         .split('\n')
         .map((line) => JSON.parse(line) as AuditRecord)
 
-      // 406 / 415 / 两个 400 均记 HTTP 错误，不产生任何误报的 notes_read tool_call
+      // 绝不泄露畸形正文、params 值或 session id 原值
+      assert.equal(rawLog.includes('BROKEN_SECRET_BODY'), false)
+      assert.equal(rawLog.includes('SECRET_PARAM_PATH'), false)
+      assert.equal(rawLog.includes('SENSITIVE_SESSION_ID_VALUE'), false)
+      assert.equal(rawLog.includes('SENSITIVE_GET_SESSION_ID'), false)
+
+      // 406 / 415 / 四个 400 均记 HTTP 错误，不产生任何误报的 notes_read tool_call
       assert.equal(
         records.some((r) => r.event === 'tool_call' && r.tool === 'notes_read'),
         false,
       )
-      assert.ok(records.some((r) => r.event === 'http_error' && r.status === 406))
-      assert.ok(records.some((r) => r.event === 'http_error' && r.status === 415))
-      assert.equal(records.filter((r) => r.event === 'bad_request' && r.status === 400).length, 2)
+      const rec406 = records.find((r) => r.event === 'http_error' && r.status === 406)
+      assert.ok(rec406)
+      assert.match(rec406.error ?? '', /Not Acceptable/i)
+      assert.equal(rec406.detail?.rpcMethod, 'tools/call')
+      assert.equal(rec406.detail?.accept, 'application/json')
+
+      const rec415 = records.find((r) => r.event === 'http_error' && r.status === 415)
+      assert.ok(rec415)
+      assert.match(rec415.error ?? '', /Unsupported Media Type/i)
+      assert.equal(rec415.detail?.rpcMethod, 'tools/call')
+      assert.equal(rec415.detail?.contentType, 'text/plain')
+
+      const badRequests = records.filter((r) => r.event === 'bad_request' && r.status === 400)
+      assert.equal(badRequests.length, 6)
+
+      const emptyRec = badRequests.find((r) => r.detail?.bodyKind === 'empty')
+      assert.ok(emptyRec)
+      assert.equal(emptyRec.detail?.bodyBytes, 0)
+      assert.match(emptyRec.error ?? '', /Parse error: Invalid JSON/i)
+
+      const emptyObjRec = badRequests.find(
+        (r) => r.detail?.bodyKind === 'object' && !r.detail?.protocolVersion,
+      )
+      assert.ok(emptyObjRec)
+      assert.equal(emptyObjRec.detail?.bodyBytes, 2)
+      assert.match(emptyObjRec.error ?? '', /Invalid JSON-RPC message/i)
+
+      const brokenRec = badRequests.find((r) => r.detail?.bodyKind === 'invalid_json')
+      assert.ok(brokenRec)
+      assert.equal(brokenRec.error, 'JSON parse error')
+      assert.equal(brokenRec.detail?.bodyBytes, '{BROKEN_SECRET_BODY'.length)
+      assert.equal(brokenRec.detail?.contentType, 'application/json')
+
+      const batchBadRec = badRequests.find((r) => r.detail?.bodyKind === 'array')
+      assert.ok(batchBadRec)
+      assert.match(batchBadRec.error ?? '', /Invalid JSON-RPC message/i)
+      assert.equal(batchBadRec.detail?.rpcMethod, `${longMethod.slice(0, 48)}…, tools/list`)
+
+      const primitiveRec = badRequests.find((r) => r.detail?.bodyKind === 'primitive')
+      assert.ok(primitiveRec)
+      assert.equal(primitiveRec.detail?.bodyBytes, 4)
+      assert.match(primitiveRec.error ?? '', /Invalid JSON-RPC message/i)
+
+      const protoRec = badRequests.find((r) => r.detail?.protocolVersion === '2099-01-01')
+      assert.ok(protoRec)
+      assert.match(protoRec.error ?? '', /Unsupported protocol version/i)
+      assert.equal(protoRec.detail?.rpcMethod, 'tools/call')
+      assert.equal(protoRec.detail?.hasSessionId, true)
+      assert.equal(protoRec.detail?.bodyKind, 'object')
+
+      const rec405 = records.find((r) => r.event === 'method_not_allowed' && r.status === 405)
+      assert.ok(rec405)
+      assert.equal(rec405.detail?.accept, 'text/event-stream')
+      assert.equal(rec405.detail?.hasSessionId, true)
 
       // batch 两条 notes_write 各自归因准确：bad.md 失败、good.md 成功，且总共只有 2 条
       const writes = records.filter((r) => r.event === 'tool_call' && r.tool === 'notes_write')

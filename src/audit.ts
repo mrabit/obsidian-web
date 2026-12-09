@@ -23,9 +23,33 @@ const MAX_QUERY_PREVIEW = 120
 const MAX_ERROR_LEN = 500
 const MAX_UA_LEN = 200
 const MAX_XFF_LEN = 120
+const MAX_RPC_METHOD_LEN = 120
+const MAX_CONTENT_TYPE_LEN = 120
+const MAX_ACCEPT_LEN = 160
+const MAX_PROTOCOL_VERSION_LEN = 40
 const MAX_PRUNED_IDS_IN_LOG = 20
 
 export type AuditToolKind = 'read' | 'write' | 'destructive'
+
+export type AuditBodyKind = 'empty' | 'invalid_json' | 'object' | 'array' | 'primitive'
+
+const VALID_BODY_KINDS = new Set<AuditBodyKind>([
+  'empty',
+  'invalid_json',
+  'object',
+  'array',
+  'primitive',
+])
+
+export interface AuditHttpErrorDetail {
+  rpcMethod?: string
+  bodyBytes?: number
+  bodyKind?: AuditBodyKind
+  protocolVersion?: string
+  hasSessionId?: boolean
+  contentType?: string
+  accept?: string
+}
 
 export type AuditEventName =
   | 'tool_call'
@@ -56,6 +80,7 @@ export interface AuditRecord {
   status?: number
   httpPath?: string
   method?: string
+  detail?: AuditHttpErrorDetail
   client?: AuditClientInfo
   error?: string
 }
@@ -76,6 +101,7 @@ export interface AuditHttpErrorInput {
   status: number
   httpPath: string
   method?: string
+  detail?: AuditHttpErrorDetail
   client?: AuditClientInfo
   error?: string
 }
@@ -154,6 +180,37 @@ function cleanClient(client?: AuditClientInfo): AuditClientInfo | undefined {
   if (client.userAgent) out.userAgent = truncate(client.userAgent, MAX_UA_LEN)
   if (client.clientName) out.clientName = truncate(client.clientName, 80)
   if (client.clientVersion) out.clientVersion = truncate(client.clientVersion, 40)
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function cleanHttpErrorDetail(detail?: AuditHttpErrorDetail): AuditHttpErrorDetail | undefined {
+  if (!detail) return undefined
+  const out: AuditHttpErrorDetail = {}
+  if (typeof detail.rpcMethod === 'string' && detail.rpcMethod.length > 0) {
+    out.rpcMethod = truncate(detail.rpcMethod, MAX_RPC_METHOD_LEN)
+  }
+  if (
+    typeof detail.bodyBytes === 'number' &&
+    Number.isFinite(detail.bodyBytes) &&
+    detail.bodyBytes >= 0
+  ) {
+    out.bodyBytes = Math.round(detail.bodyBytes)
+  }
+  if (detail.bodyKind && VALID_BODY_KINDS.has(detail.bodyKind)) {
+    out.bodyKind = detail.bodyKind
+  }
+  if (typeof detail.protocolVersion === 'string' && detail.protocolVersion.length > 0) {
+    out.protocolVersion = truncate(detail.protocolVersion, MAX_PROTOCOL_VERSION_LEN)
+  }
+  if (detail.hasSessionId === true) {
+    out.hasSessionId = true
+  }
+  if (typeof detail.contentType === 'string' && detail.contentType.length > 0) {
+    out.contentType = truncate(detail.contentType, MAX_CONTENT_TYPE_LEN)
+  }
+  if (typeof detail.accept === 'string' && detail.accept.length > 0) {
+    out.accept = truncate(detail.accept, MAX_ACCEPT_LEN)
+  }
   return Object.keys(out).length > 0 ? out : undefined
 }
 
@@ -453,6 +510,8 @@ export class AuditLogger {
       ...(input.method ? { method: input.method } : {}),
     }
     if (input.error) record.error = truncate(input.error, MAX_ERROR_LEN)
+    const detail = cleanHttpErrorDetail(input.detail)
+    if (detail) record.detail = detail
     const client = cleanClient(input.client)
     if (client) record.client = client
 
