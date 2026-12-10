@@ -5,7 +5,7 @@ services:
     ports:
       - '38472:3000'
     volumes:
-      - ${VAULT_HOST_PATH:-~/workspace/hermes/notes}:/vault
+      - ${VAULT_HOST_PATH:-./vault}:/vault
       - ./.snapshots:/snapshots
     environment:
       - VAULT_PATH=/vault
