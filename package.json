@@ -1,6 +1,6 @@
 {
   "name": "obsidian-web",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "type": "module",
   "description": "Obsidian vault MCP server with built-in read-only Web previewer, real-time sync, write guards, and snapshots",
   "main": "dist/index.js",

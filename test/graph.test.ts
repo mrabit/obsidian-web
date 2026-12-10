@@ -231,6 +231,32 @@ test('filterVaultGraph 与 extractLocalSubgraph 正确按开关过滤与 1/2 跳
     'c.md@2',
     'unresolved:todo@1',
   ])
+
+  // 局部图谱开启标签时，1 跳包含标签节点，2 跳可经共同标签触达同标签笔记
+  const graphWithSharedTag = {
+    nodes: [
+      ...graph.nodes,
+      { id: 'tagged-peer.md', label: 'tagged-peer', kind: 'note' as const, group: '', degree: 1 },
+    ],
+    edges: [...graph.edges, { source: 'tagged-peer.md', target: 'tag:ops', kind: 'tag' as const }],
+  }
+  const localTag1 = extractLocalSubgraph(graphWithSharedTag, 'tagged-peer.md', {
+    depth: 1,
+    showTags: true,
+  })
+  assert.deepEqual(localTag1.nodes.map((n) => `${n.id}@${n.distance}`).sort(), [
+    'tag:ops@1',
+    'tagged-peer.md@0',
+  ])
+  const localTag2 = extractLocalSubgraph(graphWithSharedTag, 'tagged-peer.md', {
+    depth: 2,
+    showTags: true,
+  })
+  assert.deepEqual(localTag2.nodes.map((n) => `${n.id}@${n.distance}`).sort(), [
+    'a.md@2',
+    'tag:ops@1',
+    'tagged-peer.md@0',
+  ])
 })
 
 test('ForceSimulation 迭代产生有限坐标、支持退火收敛、重合坐标不爆栈且热更新继承旧坐标', () => {
@@ -478,6 +504,265 @@ test('GlobalGraphView 与 TocSidebar 局部图谱正确渲染统计、过滤器�
         alertBanner.querySelector<HTMLButtonElement>('button')?.click()
       })
       assert.equal(retriedNote, 1)
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+    }
+  })
+})
+
+test('GlobalGraphView 与 TocSidebar 标签开关支持切换与 localStorage 持久化', async () => {
+  await withJsdom(async (dom, createRoot) => {
+    const container = dom.window.document.getElementById('root')!
+    const sampleGraph = {
+      nodes: [
+        { id: 'tech/a.md', label: 'a', kind: 'note' as const, group: 'tech', degree: 1 },
+        { id: 'tagged-only.md', label: 'tagged-only', kind: 'note' as const, group: '', degree: 1 },
+        { id: 'bare.md', label: 'bare', kind: 'note' as const, group: '', degree: 0 },
+        { id: 'tag:ops', label: '#ops', kind: 'tag' as const, group: '', degree: 2 },
+      ],
+      edges: [
+        { source: 'tech/a.md', target: 'tag:ops', kind: 'tag' as const },
+        { source: 'tagged-only.md', target: 'tag:ops', kind: 'tag' as const },
+      ],
+    }
+
+    // 1. 全局图谱：开启「标签节点」后写入 localStorage，重新挂载仍保留开启态
+    let root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(GlobalGraphView, {
+            graph: sampleGraph,
+            graphError: null,
+            onRetryGraph: () => {},
+            theme: 'dark',
+            activeNotePath: null,
+            onOpenNote: () => {},
+            onOpenTag: () => {},
+          }),
+        )
+      })
+      assert.equal(container.querySelector('#graph-stats')?.textContent, '3 节点 · 0 连线')
+
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('#btn-graph-settings')?.click()
+      })
+      const tagCheckbox = [...container.querySelectorAll<HTMLLabelElement>('.graph-toggle-row')]
+        .find((el) => el.textContent?.includes('标签节点'))
+        ?.querySelector<HTMLInputElement>('input')
+      assert.ok(tagCheckbox)
+      await act(async () => {
+        tagCheckbox.click()
+      })
+      assert.equal(container.querySelector('#graph-stats')?.textContent, '4 节点 · 2 连线')
+      assert.equal(dom.window.localStorage.getItem('obsidian-preview-graph-show-tags'), '1')
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+    }
+
+    root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(GlobalGraphView, {
+            graph: sampleGraph,
+            graphError: null,
+            onRetryGraph: () => {},
+            theme: 'dark',
+            activeNotePath: null,
+            onOpenNote: () => {},
+            onOpenTag: () => {},
+          }),
+        )
+      })
+      assert.equal(
+        container.querySelector('#graph-stats')?.textContent,
+        '4 节点 · 2 连线',
+        '重新挂载全局图谱应从 localStorage 恢复标签节点开启状态',
+      )
+
+      // 触发无命中搜索后点「重置筛选」，应保留已持久化的标签节点偏好不被误清
+      const searchInput = container.querySelector<HTMLInputElement>('#graph-search-input')
+      assert.ok(searchInput)
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(
+          dom.window.HTMLInputElement.prototype,
+          'value',
+        )?.set
+        setter?.call(searchInput, 'no-such-node-xyz')
+        searchInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+      })
+      const resetBtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+        b.textContent?.includes('重置筛选'),
+      )
+      assert.ok(resetBtn)
+      await act(async () => {
+        resetBtn.click()
+      })
+      assert.equal(container.querySelector('#graph-stats')?.textContent, '4 节点 · 2 连线')
+      assert.equal(dom.window.localStorage.getItem('obsidian-preview-graph-show-tags'), '1')
+
+      // 显式取消勾选「标签节点」，持久化为 '0'
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('#btn-graph-settings')?.click()
+      })
+      const tagCheckbox = [...container.querySelectorAll<HTMLLabelElement>('.graph-toggle-row')]
+        .find((el) => el.textContent?.includes('标签节点'))
+        ?.querySelector<HTMLInputElement>('input')
+      assert.ok(tagCheckbox)
+      await act(async () => {
+        tagCheckbox.click()
+      })
+      assert.equal(container.querySelector('#graph-stats')?.textContent, '3 节点 · 0 连线')
+      assert.equal(dom.window.localStorage.getItem('obsidian-preview-graph-show-tags'), '0')
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+    }
+
+    // 再次重新挂载，应保持关闭状态
+    root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(GlobalGraphView, {
+            graph: sampleGraph,
+            graphError: null,
+            onRetryGraph: () => {},
+            theme: 'dark',
+            activeNotePath: null,
+            onOpenNote: () => {},
+            onOpenTag: () => {},
+          }),
+        )
+      })
+      assert.equal(container.querySelector('#graph-stats')?.textContent, '3 节点 · 0 连线')
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+    }
+
+    // 2. 局部图谱：仅靠标签关联的笔记默认无画布，点 `#` 开关后挂载画布并持久化，重新挂载仍保持开启
+    root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(TocSidebar, {
+            collapsed: false,
+            headings: [],
+            activeHeadingId: null,
+            onJumpToHeading: () => {},
+            currentPath: 'tagged-only.md',
+            graph: sampleGraph,
+            graphError: null,
+            theme: 'dark',
+            onOpenGlobalGraph: () => {},
+          }),
+        )
+      })
+      assert.equal(container.querySelector('#local-graph-panel canvas'), null)
+      assert.match(container.querySelector('#local-graph-panel')?.textContent ?? '', /暂无关联笔记/)
+
+      const tagBtn = container.querySelector<HTMLButtonElement>('.local-tag-btn')
+      assert.ok(tagBtn)
+      assert.equal(tagBtn.getAttribute('aria-pressed'), 'false')
+      assert.equal(tagBtn.getAttribute('aria-label'), '显示标签关联')
+      await act(async () => {
+        tagBtn.click()
+      })
+      assert.equal(tagBtn.getAttribute('aria-pressed'), 'true')
+      assert.equal(tagBtn.getAttribute('aria-label'), '显示标签关联')
+      assert.ok(container.querySelector('#local-graph-panel canvas'))
+      assert.equal(dom.window.localStorage.getItem('obsidian-preview-local-graph-show-tags'), '1')
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+    }
+
+    root = createRoot(container)
+    try {
+      // 开启标签关联后，既无双链也无标签的笔记显示「暂无关联笔记或标签」
+      await act(async () => {
+        root.render(
+          React.createElement(TocSidebar, {
+            collapsed: false,
+            headings: [],
+            activeHeadingId: null,
+            onJumpToHeading: () => {},
+            currentPath: 'bare.md',
+            graph: sampleGraph,
+            graphError: null,
+            theme: 'dark',
+            onOpenGlobalGraph: () => {},
+          }),
+        )
+      })
+      assert.match(
+        container.querySelector('#local-graph-panel')?.textContent ?? '',
+        /暂无关联笔记或标签/,
+      )
+
+      await act(async () => {
+        root.render(
+          React.createElement(TocSidebar, {
+            collapsed: false,
+            headings: [],
+            activeHeadingId: null,
+            onJumpToHeading: () => {},
+            currentPath: 'tagged-only.md',
+            graph: sampleGraph,
+            graphError: null,
+            theme: 'dark',
+            onOpenGlobalGraph: () => {},
+          }),
+        )
+      })
+      const tagBtn = container.querySelector<HTMLButtonElement>('.local-tag-btn')
+      assert.equal(tagBtn?.getAttribute('aria-pressed'), 'true')
+      assert.ok(
+        container.querySelector('#local-graph-panel canvas'),
+        '重新挂载局部图谱应从 localStorage 恢复标签关联开启状态',
+      )
+      await act(async () => {
+        tagBtn?.click()
+      })
+      assert.equal(tagBtn?.getAttribute('aria-pressed'), 'false')
+      assert.equal(container.querySelector('#local-graph-panel canvas'), null)
+      assert.equal(dom.window.localStorage.getItem('obsidian-preview-local-graph-show-tags'), '0')
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+    }
+
+    // 再次重新挂载，应保持关闭状态
+    root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(TocSidebar, {
+            collapsed: false,
+            headings: [],
+            activeHeadingId: null,
+            onJumpToHeading: () => {},
+            currentPath: 'tagged-only.md',
+            graph: sampleGraph,
+            graphError: null,
+            theme: 'dark',
+            onOpenGlobalGraph: () => {},
+          }),
+        )
+      })
+      const tagBtn = container.querySelector<HTMLButtonElement>('.local-tag-btn')
+      assert.equal(tagBtn?.getAttribute('aria-pressed'), 'false')
+      assert.equal(container.querySelector('#local-graph-panel canvas'), null)
     } finally {
       await act(async () => {
         root.unmount()

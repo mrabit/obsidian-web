@@ -10,6 +10,24 @@ import {
 } from '../graphLayout.ts'
 import { GraphCanvas } from './GraphCanvas.tsx'
 
+const GRAPH_SHOW_TAGS_KEY = 'obsidian-preview-graph-show-tags'
+
+function loadShowTagsPref(): boolean {
+  try {
+    return window.localStorage.getItem(GRAPH_SHOW_TAGS_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function saveShowTagsPref(value: boolean): void {
+  try {
+    window.localStorage.setItem(GRAPH_SHOW_TAGS_KEY, value ? '1' : '0')
+  } catch {
+    // ignore
+  }
+}
+
 export interface GlobalGraphViewProps {
   graph: VaultGraphPayload | null
   graphError: string | null
@@ -31,8 +49,13 @@ export function GlobalGraphView({
 }: GlobalGraphViewProps) {
   const [searchQuery, setSearchQuery] = useState('')
   const [showOrphans, setShowOrphans] = useState(true)
-  const [showTags, setShowTags] = useState(false)
+  const [showTags, setShowTags] = useState(() => loadShowTagsPref())
   const [showUnresolved, setShowUnresolved] = useState(true)
+
+  const updateShowTags = useCallback((next: boolean) => {
+    setShowTags(next)
+    saveShowTagsPref(next)
+  }, [])
   const [showArrows, setShowArrows] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [forces, setForces] = useState<ForceParams>(() => ({ ...DEFAULT_GLOBAL_FORCES }))
@@ -87,7 +110,7 @@ export function GlobalGraphView({
     [onOpenNote, onOpenTag],
   )
 
-  const hasFilterActive = searchQuery.trim() !== '' || !showOrphans || !showUnresolved || showTags
+  const hasFilterActive = searchQuery.trim() !== '' || !showOrphans || !showUnresolved
 
   if (graphError && !graph) {
     return (
@@ -133,7 +156,6 @@ export function GlobalGraphView({
                 setSearchQuery('')
                 setShowOrphans(true)
                 setShowUnresolved(true)
-                setShowTags(false)
               }}
             >
               重置筛选
@@ -237,7 +259,7 @@ export function GlobalGraphView({
                 <input
                   type="checkbox"
                   checked={showTags}
-                  onChange={(e) => setShowTags(e.target.checked)}
+                  onChange={(e) => updateShowTags(e.target.checked)}
                 />
               </label>
               <label className="graph-toggle-row">

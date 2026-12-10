@@ -4,6 +4,24 @@ import { collectGraphGroups, extractLocalSubgraph, type FilteredGraphNode } from
 import type { RenderedHeading } from '../markdown.ts'
 import { GraphCanvas } from './GraphCanvas.tsx'
 
+const LOCAL_GRAPH_SHOW_TAGS_KEY = 'obsidian-preview-local-graph-show-tags'
+
+function loadLocalShowTagsPref(): boolean {
+  try {
+    return window.localStorage.getItem(LOCAL_GRAPH_SHOW_TAGS_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function saveLocalShowTagsPref(value: boolean): void {
+  try {
+    window.localStorage.setItem(LOCAL_GRAPH_SHOW_TAGS_KEY, value ? '1' : '0')
+  } catch {
+    // ignore
+  }
+}
+
 export interface TocSidebarProps {
   collapsed: boolean
   headings: RenderedHeading[]
@@ -36,6 +54,7 @@ export function TocSidebar({
 }: TocSidebarProps) {
   const [localExpanded, setLocalExpanded] = useState(true)
   const [depth, setDepth] = useState<1 | 2>(1)
+  const [showTags, setShowTags] = useState(() => loadLocalShowTagsPref())
   const [localFitSeq, setLocalFitSeq] = useState(0)
 
   const handleDepthChange = useCallback(
@@ -47,6 +66,13 @@ export function TocSidebar({
     [depth],
   )
 
+  const handleToggleTags = useCallback(() => {
+    const next = !showTags
+    setShowTags(next)
+    saveLocalShowTagsPref(next)
+    setLocalFitSeq((n) => n + 1)
+  }, [showTags])
+
   const minLevel = headings.length > 0 ? Math.min(...headings.map((h) => h.level)) : 1
 
   const allGroups = useMemo(() => (graph ? collectGraphGroups(graph.nodes) : []), [graph])
@@ -55,10 +81,10 @@ export function TocSidebar({
     if (!graph || !currentPath) return null
     return extractLocalSubgraph(graph, currentPath, {
       depth,
-      showTags: false,
+      showTags,
       showUnresolved: true,
     })
-  }, [graph, currentPath, depth])
+  }, [graph, currentPath, depth, showTags])
 
   const handleSelectLocalNode = useCallback(
     (node: FilteredGraphNode) => {
@@ -115,6 +141,16 @@ export function TocSidebar({
                   2跳
                 </button>
               </div>
+              <button
+                type="button"
+                className={`local-tag-btn${showTags ? ' is-active' : ''}`}
+                aria-pressed={showTags}
+                aria-label="显示标签关联"
+                title={showTags ? '隐藏标签节点' : '显示标签节点'}
+                onClick={handleToggleTags}
+              >
+                #
+              </button>
               {onOpenGlobalGraph ? (
                 <button
                   type="button"
@@ -142,7 +178,9 @@ export function TocSidebar({
             ) : !localSubgraph ? (
               <div className="local-graph-empty">加载中…</div>
             ) : localSubgraph.edges.length === 0 ? (
-              <div className="local-graph-empty">暂无关联笔记</div>
+              <div className="local-graph-empty">
+                {showTags ? '暂无关联笔记或标签' : '暂无关联笔记'}
+              </div>
             ) : (
               <div className="local-graph-body">
                 <GraphCanvas
