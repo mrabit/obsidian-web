@@ -3,7 +3,8 @@ import { test } from 'node:test'
 import { JSDOM } from 'jsdom'
 import React, { act } from 'react'
 import { resetBacklinkCache } from '../src/backlinks.ts'
-import { buildVaultGraph } from '../src/graph.ts'
+import { buildVaultGraph, buildVaultGraphSerialized } from '../src/graph.ts'
+import { resetNoteIndexCache } from '../src/note-index.ts'
 import { resetTagIndexCache } from '../src/tags.ts'
 import { buildGraphUrl, buildTagUrl } from '../web/src/api.ts'
 import { GlobalGraphView } from '../web/src/components/GlobalGraphView.tsx'
@@ -876,4 +877,48 @@ test('GlobalGraphView 搜索瞬时 0 命中时保留 GraphCanvas 挂载并叠加
       })
     }
   })
+})
+
+test('buildVaultGraph 默认排除归档，includeArchived=true 时归档节点 group 为空且带 archived 标记，双视图 ETag 独立', () => {
+  const sb = makeSandbox()
+  try {
+    sb.write('技术/a.md', '# A\n#active-tag\n引用 [[b]]\n')
+    sb.write('技术/b.md', '# B\n')
+    sb.write('Archive/技术/old.md', '# Old\n#archived-tag\n引用 [[a]]\n')
+    const ctx = { root: sb.vault, snapshots: sb.snapshots }
+
+    const activeGraph = buildVaultGraph(ctx)
+    assert.deepEqual(
+      activeGraph.nodes.filter((n) => n.kind === 'note').map((n) => n.id),
+      ['技术/a.md', '技术/b.md'],
+    )
+    assert.equal(
+      activeGraph.nodes.some((n) => n.id === 'tag:archived-tag'),
+      false,
+    )
+    assert.equal('archived' in activeGraph.nodes[0], false)
+
+    const allGraph = buildVaultGraph(ctx, { includeArchived: true })
+    const oldNode = allGraph.nodes.find((n) => n.id === 'Archive/技术/old.md')
+    assert.ok(oldNode, 'includeArchived=true 应包含归档节点')
+    assert.equal(oldNode.archived, true)
+    assert.equal(oldNode.group, '', '归档节点 group 必须为空串，避免挤乱活跃目录调色板')
+    assert.equal(
+      allGraph.nodes.find((n) => n.id === '技术/a.md')?.group,
+      '技术',
+      '活跃节点分组不变',
+    )
+    assert.equal(
+      allGraph.nodes.some((n) => n.id === 'tag:archived-tag'),
+      true,
+    )
+
+    const serActive = buildVaultGraphSerialized(ctx)
+    const serAll = buildVaultGraphSerialized(ctx, { includeArchived: true })
+    assert.notEqual(serActive.etag, serAll.etag)
+    assert.equal(buildVaultGraphSerialized(ctx).etag, serActive.etag)
+  } finally {
+    resetNoteIndexCache()
+    sb.cleanup()
+  }
 })

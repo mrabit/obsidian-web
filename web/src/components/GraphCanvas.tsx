@@ -42,6 +42,8 @@ interface PaletteTokens {
   edgeTag: string
   unresolvedFill: string
   unresolvedStroke: string
+  archivedFill: string
+  archivedStroke: string
   tagColor: string
   accent: string
   accentGlow: string
@@ -62,6 +64,8 @@ function paletteForTheme(theme: 'dark' | 'light'): PaletteTokens {
       edgeTag: 'rgba(13, 148, 136, 0.28)',
       unresolvedFill: 'rgba(148, 163, 184, 0.18)',
       unresolvedStroke: 'rgba(100, 116, 139, 0.6)',
+      archivedFill: 'rgba(148, 163, 184, 0.42)',
+      archivedStroke: 'rgba(100, 116, 139, 0.78)',
       tagColor: '#0d9488',
       accent: '#6c5ce7',
       accentGlow: 'rgba(108, 92, 231, 0.24)',
@@ -80,6 +84,8 @@ function paletteForTheme(theme: 'dark' | 'light'): PaletteTokens {
     edgeTag: 'rgba(45, 212, 191, 0.26)',
     unresolvedFill: 'rgba(113, 113, 122, 0.18)',
     unresolvedStroke: 'rgba(161, 161, 170, 0.55)',
+    archivedFill: 'rgba(161, 161, 170, 0.34)',
+    archivedStroke: 'rgba(161, 161, 170, 0.72)',
     tagColor: '#2dd4bf',
     accent: '#9b8cff',
     accentGlow: 'rgba(155, 140, 255, 0.28)',
@@ -493,6 +499,20 @@ export function GraphCanvas({
           ctx.lineWidth = Math.max(1.2, 1.5 * invZoom)
           ctx.stroke()
         }
+      } else if (n.data.archived) {
+        ctx.beginPath()
+        ctx.arc(n.x, n.y, r, 0, Math.PI * 2)
+        ctx.fillStyle = isActive ? palette.accent : palette.archivedFill
+        ctx.fill()
+        ctx.setLineDash([2.5 * invZoom, 2 * invZoom])
+        ctx.strokeStyle = isActive
+          ? palette.nodeStroke
+          : isHovered
+            ? palette.accent
+            : palette.archivedStroke
+        ctx.lineWidth = Math.max(1.1, (isActive || isHovered ? 1.6 : 1.2) * invZoom)
+        ctx.stroke()
+        ctx.setLineDash([])
       } else {
         const fill = isActive
           ? palette.accent

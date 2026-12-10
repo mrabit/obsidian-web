@@ -16,6 +16,7 @@ import {
   writeNote,
 } from '../src/vault.ts'
 import { VaultPathError } from '../src/paths.ts'
+import { createNotePathIndex, resolveWikiTarget } from '../src/note-links.ts'
 import { readTrash } from '../src/trash.ts'
 import { makeSandbox } from './helpers.ts'
 
@@ -471,6 +472,80 @@ test('outlineOf 遵循 CommonMark 3 空格围栏上限，replaceLines 剥离 CRL
     // listSnapshots / pruneSnapshots 拒绝越界与尾斜杠路径
     assert.throws(() => listSnapshots(ctx, '../outside.md'), VaultPathError)
     assert.throws(() => pruneSnapshots(ctx, 7, 'dir/'), VaultPathError)
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('createNotePathIndex 短名双链活跃优先、归档兜底，完整路径仍精确命中', () => {
+  const paths = ['Archive/技术/规划.md', 'Archive/仅归档.md', '技术/规划.md', '其他/记录.md']
+  const idx = createNotePathIndex(paths, { archiveDir: 'Archive' })
+  assert.equal(resolveWikiTarget('规划', idx), '技术/规划.md')
+  assert.equal(resolveWikiTarget('仅归档', idx), 'Archive/仅归档.md')
+  assert.equal(resolveWikiTarget('Archive/技术/规划', idx), 'Archive/技术/规划.md')
+  assert.equal(resolveWikiTarget('技术/规划', idx), '技术/规划.md')
+
+  // 支持自定义中文归档目录
+  const cnIdx = createNotePathIndex(['归档/日记.md', '生活/日记.md'], { archiveDir: '归档' })
+  assert.equal(resolveWikiTarget('日记', cnIdx), '生活/日记.md')
+  assert.equal(resolveWikiTarget('归档/日记', cnIdx), '归档/日记.md')
+})
+
+test('readNote 返回 archived 标记且 listNotes 正确过滤归档目录', () => {
+  const sb = makeSandbox()
+  try {
+    const ctx = open(sb)
+    sb.write('技术/活跃.md', '# 活跃\n内容\n')
+    sb.write('Archive/技术/旧稿.md', '# 旧稿\n历史\n')
+    sb.write('Archive/独立.md', '# 独立\n')
+
+    // readNote 始终可读并准确标注 archived（含 outlineOnly 与分段读取）
+    assert.equal(readNote(ctx, '技术/活跃.md').archived, false)
+    assert.equal(readNote(ctx, 'Archive/技术/旧稿.md').archived, true)
+    assert.equal(readNote(ctx, 'Archive/技术/旧稿.md', { outlineOnly: true }).archived, true)
+    assert.equal(readNote(ctx, 'Archive/技术/旧稿.md', { startLine: 1, endLine: 1 }).archived, true)
+
+    // 默认排除归档
+    assert.deepEqual(
+      listNotes(ctx).map((n) => n.path),
+      ['技术/活跃.md'],
+    )
+    // includeArchived 包含全部
+    assert.deepEqual(
+      listNotes(ctx, { includeArchived: true }).map((n) => n.path),
+      ['Archive/技术/旧稿.md', 'Archive/独立.md', '技术/活跃.md'],
+    )
+    // onlyArchived 只列归档
+    assert.deepEqual(
+      listNotes(ctx, { onlyArchived: true }).map((n) => n.path),
+      ['Archive/技术/旧稿.md', 'Archive/独立.md'],
+    )
+    // 冲突参数拒绝
+    assert.throws(() => listNotes(ctx, { onlyArchived: true, includeArchived: false }), VaultError)
+    // 显式 dir 指向归档目录时，无论 includeArchived 省略或显式 false 均返回归档内容
+    assert.deepEqual(
+      listNotes(ctx, { dir: 'Archive' }).map((n) => n.path),
+      ['Archive/技术/旧稿.md', 'Archive/独立.md'],
+    )
+    assert.deepEqual(
+      listNotes(ctx, { dir: 'Archive/技术', includeArchived: false }).map((n) => n.path),
+      ['Archive/技术/旧稿.md'],
+    )
+
+    // 支持自定义中文与嵌套归档目录
+    sb.write('Meta/Archive/嵌套.md', '# 嵌套\n')
+    sb.write('Meta/活跃.md', '# Meta 活跃\n')
+    const nestedCtx = { ...ctx, archiveDir: 'Meta/Archive' }
+    assert.equal(readNote(nestedCtx, 'Meta/Archive/嵌套.md').archived, true)
+    assert.equal(readNote(nestedCtx, 'Meta/活跃.md').archived, false)
+    assert.deepEqual(
+      listNotes(nestedCtx, { dir: 'Meta' }).map((n) => n.path),
+      ['Meta/活跃.md'],
+    )
+    assert.deepEqual(
+      listNotes(nestedCtx, { onlyArchived: true }).map((n) => n.path),
+      ['Meta/Archive/嵌套.md'],
+    )
   } finally {
     sb.cleanup()
   }

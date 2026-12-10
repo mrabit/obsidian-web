@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Token } from 'marked'
 import { parse as parseYaml } from 'yaml'
+import { DEFAULT_ARCHIVE_DIR, isArchivedPath } from './archive-paths.ts'
 import {
   collectRawLinks,
   createNotePathIndex,
@@ -119,8 +120,8 @@ function stateOf(root: string): VaultNoteIndexState {
  * 一次目录遍历、变动文件一次读盘 + 一次 SHA-256 + 一次 marked.lexer()，消除标签与反链双倍开销。
  */
 export function syncVaultNoteIndex(ctx: VaultCtx): VaultNoteIndexState {
-  // 索引必须看到全部笔记：不能沿用 listNotes 的 2000 篇默认上限
-  const listed = listNotesStat(ctx, { limit: Number.POSITIVE_INFINITY })
+  // 索引必须看到全部笔记（含归档目录）：不能沿用 listNotes 的 2000 篇默认上限与默认排除归档
+  const listed = listNotesStat(ctx, { limit: Number.POSITIVE_INFINITY, includeArchived: true })
   const state = stateOf(ctx.root)
   const cache = state.notes
 
@@ -201,14 +202,23 @@ export function getDerivedView<T>(
   return value
 }
 
-/** 共享的已排序路径清单与 NotePathIndex（按 revision 缓存） */
-export function getVaultPathIndex(state: VaultNoteIndexState): {
+/** 共享的已排序路径清单与 NotePathIndex（按 revision + archiveDir + scope 缓存） */
+export function getVaultPathIndex(
+  state: VaultNoteIndexState,
+  opts: { archiveDir?: string; includeArchived?: boolean } = {},
+): {
   sortedPaths: string[]
   pathIndex: NotePathIndex
 } {
-  return getDerivedView(state, 'pathIndex', (s) => {
-    const sortedPaths = [...s.notes.keys()].sort((a, b) => a.localeCompare(b))
-    const pathIndex = createNotePathIndex(sortedPaths)
+  const archiveDir = opts.archiveDir ?? DEFAULT_ARCHIVE_DIR
+  const includeArchived = opts.includeArchived ?? false
+  const cacheKey = `pathIndex:${archiveDir.toLowerCase()}:${includeArchived ? 'all' : 'active'}`
+  return getDerivedView(state, cacheKey, (s) => {
+    const rawPaths = includeArchived
+      ? [...s.notes.keys()]
+      : [...s.notes.keys()].filter((p) => !isArchivedPath(p, archiveDir))
+    const sortedPaths = rawPaths.sort((a, b) => a.localeCompare(b))
+    const pathIndex = createNotePathIndex(sortedPaths, includeArchived ? { archiveDir } : undefined)
     return { sortedPaths, pathIndex }
   })
 }

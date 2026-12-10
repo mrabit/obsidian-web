@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, realpathSync, type Stats } from 'node:fs'
 import { dirname, isAbsolute, join, normalize, relative, sep } from 'node:path'
+import { normalizeArchiveDir } from './archive-paths.ts'
 
 /** 不出现在工具视野里的路径（Obsidian 内部目录 / 回收站 / VCS） */
 const EXCLUDED_SEGMENTS = new Set(['.obsidian', '.git', '.trash'])
@@ -176,4 +177,16 @@ export function resolveDir(vaultRoot: string, dirPath: string): string {
   }
   assertRealPathWithin(vaultRoot, abs, dirPath, true)
   return abs
+}
+
+/** 校验并归一化归档目录相对路径，同时拦截符号链接越界与指向保留目录 */
+export function resolveArchiveDir(vaultRoot: string, raw: string): string {
+  let normalized: string
+  try {
+    normalized = normalizeArchiveDir(raw)
+  } catch (err) {
+    throw new VaultPathError(err instanceof Error ? err.message : String(err))
+  }
+  resolveDir(vaultRoot, normalized)
+  return normalized
 }

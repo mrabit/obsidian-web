@@ -27,7 +27,12 @@ afterEach(() => {
 
 type ExtraOpts = Pick<
   HttpOptions,
-  'authToken' | 'webDir' | 'watchIntervalMs' | 'heartbeatIntervalMs' | 'maxSseClients'
+  | 'authToken'
+  | 'webDir'
+  | 'watchIntervalMs'
+  | 'heartbeatIntervalMs'
+  | 'maxSseClients'
+  | 'archiveDir'
 >
 
 function makeWebFixture(): { dir: string; cleanup: () => void } {
@@ -598,5 +603,161 @@ test('静态资源支持带哈希 immutable 强缓存与 ETag 304 协商，/api/
     } finally {
       rmSync(outsideDir, { recursive: true, force: true })
     }
+  })
+})
+
+test('Web 只读 API 默认排除归档，支持 includeArchived=1、直链读归档与双视图图谱 304 协商', async () => {
+  await withWebServer(
+    async ({ url, sb }) => {
+      sb.write('技术/活跃.md', '# 活跃\n#active 关键词-web\n')
+      sb.write('归档/技术/旧稿.md', '# 旧稿\n#archived 关键词-web\n引用 [[活跃]]\n')
+
+      // 1. /api/notes 默认只回活跃，同时带 archivedCount 与 archiveDir
+      const notesDefault = (await (await fetch(`${url}/api/notes`)).json()) as {
+        notes: Array<{ path: string }>
+        total: number
+        archivedCount: number
+        archiveDir: string
+      }
+      assert.deepEqual(
+        notesDefault.notes.map((n) => n.path),
+        ['技术/活跃.md'],
+      )
+      assert.equal(notesDefault.total, 1)
+      assert.equal(notesDefault.archivedCount, 1)
+      assert.equal(notesDefault.archiveDir, '归档')
+
+      const notesAll = (await (await fetch(`${url}/api/notes?includeArchived=1`)).json()) as {
+        notes: Array<{ path: string }>
+        total: number
+        archivedCount: number
+        archiveDir: string
+      }
+      assert.deepEqual(
+        notesAll.notes.map((n) => n.path),
+        ['归档/技术/旧稿.md', '技术/活跃.md'],
+      )
+      assert.equal(notesAll.total, 2)
+      assert.equal(notesAll.archivedCount, 1)
+
+      // 2. /api/note 直链可读归档笔记并带 archived 标记
+      const noteArchived = (await (
+        await fetch(`${url}/api/note?path=${encodeURIComponent('归档/技术/旧稿.md')}`)
+      ).json()) as { path: string; archived: boolean }
+      assert.equal(noteArchived.path, '归档/技术/旧稿.md')
+      assert.equal(noteArchived.archived, true)
+      const noteActive = (await (
+        await fetch(`${url}/api/note?path=${encodeURIComponent('技术/活跃.md')}`)
+      ).json()) as { archived: boolean }
+      assert.equal(noteActive.archived, false)
+
+      // 3. /api/search、/api/tags、/api/backlinks 按 includeArchived 过滤
+      const searchDef = (await (
+        await fetch(`${url}/api/search?q=${encodeURIComponent('关键词-web')}`)
+      ).json()) as { hits: Array<{ path: string }> }
+      assert.deepEqual(
+        searchDef.hits.map((h) => h.path),
+        ['技术/活跃.md'],
+      )
+      const searchAll = (await (
+        await fetch(`${url}/api/search?q=${encodeURIComponent('关键词-web')}&includeArchived=1`)
+      ).json()) as { hits: Array<{ path: string }> }
+      assert.deepEqual(
+        searchAll.hits.map((h) => h.path),
+        ['归档/技术/旧稿.md', '技术/活跃.md'],
+      )
+
+      const tagsDef = (await (await fetch(`${url}/api/tags`)).json()) as {
+        tags: Array<{ tag: string }>
+      }
+      assert.deepEqual(
+        tagsDef.tags.map((t) => t.tag),
+        ['active'],
+      )
+      const tagsAll = (await (await fetch(`${url}/api/tags?includeArchived=1`)).json()) as {
+        tags: Array<{ tag: string }>
+      }
+      assert.deepEqual(tagsAll.tags.map((t) => t.tag).sort(), ['active', 'archived'])
+      const tagExpandDef = (await (await fetch(`${url}/api/tags?tag=archived`)).json()) as {
+        paths: string[]
+      }
+      assert.deepEqual(tagExpandDef.paths, [])
+      const tagExpandAll = (await (
+        await fetch(`${url}/api/tags?tag=archived&includeArchived=1`)
+      ).json()) as { paths: string[] }
+      assert.deepEqual(tagExpandAll.paths, ['归档/技术/旧稿.md'])
+
+      const blDef = (await (
+        await fetch(`${url}/api/backlinks?path=${encodeURIComponent('技术/活跃.md')}`)
+      ).json()) as { backlinks: Array<{ path: string }> }
+      assert.deepEqual(blDef.backlinks, [])
+      const blAll = (await (
+        await fetch(
+          `${url}/api/backlinks?path=${encodeURIComponent('技术/活跃.md')}&includeArchived=1`,
+        )
+      ).json()) as { backlinks: Array<{ path: string }> }
+      assert.deepEqual(
+        blAll.backlinks.map((b) => b.path),
+        ['归档/技术/旧稿.md'],
+      )
+
+      // 4. /api/graph 双视图 ETag 独立 304 协商，交叉携带不误中 304
+      const gDefRes = await fetch(`${url}/api/graph`)
+      const gDefEtag = gDefRes.headers.get('etag')!
+      const gDef = (await gDefRes.json()) as { nodes: Array<{ id: string; archived?: boolean }> }
+      assert.equal(
+        gDef.nodes.some((n) => n.id === '归档/技术/旧稿.md'),
+        false,
+      )
+
+      const gAllRes = await fetch(`${url}/api/graph?includeArchived=1`)
+      const gAllEtag = gAllRes.headers.get('etag')!
+      const gAll = (await gAllRes.json()) as {
+        nodes: Array<{ id: string; group: string; archived?: boolean }>
+      }
+      assert.notEqual(gDefEtag, gAllEtag)
+      const archivedNode = gAll.nodes.find((n) => n.id === '归档/技术/旧稿.md')
+      assert.ok(archivedNode)
+      assert.equal(archivedNode.archived, true)
+      assert.equal(archivedNode.group, '')
+
+      assert.equal(
+        (await fetch(`${url}/api/graph`, { headers: { 'if-none-match': gDefEtag } })).status,
+        304,
+      )
+      assert.equal(
+        (
+          await fetch(`${url}/api/graph?includeArchived=1`, {
+            headers: { 'if-none-match': gAllEtag },
+          })
+        ).status,
+        304,
+      )
+      assert.equal(
+        (
+          await fetch(`${url}/api/graph?includeArchived=1`, {
+            headers: { 'if-none-match': gDefEtag },
+          })
+        ).status,
+        200,
+      )
+    },
+    { archiveDir: '归档' },
+  )
+})
+
+test('/api/asset?name= 同名附件优先命中活跃目录，仅在活跃库不存在时兜底归档目录', async () => {
+  await withWebServer(async ({ url, sb }) => {
+    sb.write('Archive/旧项目/cover.png', 'ARCHIVED_PNG')
+    sb.write('技术/cover.png', 'ACTIVE_PNG')
+    sb.write('Archive/仅归档/only.png', 'ONLY_ARCHIVED_PNG')
+
+    const activeRes = await fetch(`${url}/api/asset?name=cover.png`)
+    assert.equal(activeRes.status, 200)
+    assert.equal(await activeRes.text(), 'ACTIVE_PNG')
+
+    const fallbackRes = await fetch(`${url}/api/asset?name=only.png`)
+    assert.equal(fallbackRes.status, 200)
+    assert.equal(await fallbackRes.text(), 'ONLY_ARCHIVED_PNG')
   })
 })

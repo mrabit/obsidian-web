@@ -1,4 +1,5 @@
 import type { Token } from 'marked'
+import { isArchivedPath } from './archive-paths.ts'
 import { walkMarkedTokens } from './tag-syntax.ts'
 
 /**
@@ -56,8 +57,11 @@ function isNotePathIndex(paths: NotePathCollection): paths is NotePathIndex {
   return !Array.isArray(paths)
 }
 
-/** 一次性构建全库路径索引：exact / 小写全路径 / 字典序消歧的短名映射 */
-export function createNotePathIndex(notePaths: readonly string[]): NotePathIndex {
+/** 一次性构建全库路径索引：exact / 小写全路径 / 字典序消歧的短名映射（传入 archiveDir 时短名活跃优先、归档兜底） */
+export function createNotePathIndex(
+  notePaths: readonly string[],
+  opts?: { archiveDir?: string },
+): NotePathIndex {
   const exact = new Set<string>()
   const byLower = new Map<string, string>()
   const byBaseLower = new Map<string, string>()
@@ -68,7 +72,15 @@ export function createNotePathIndex(notePaths: readonly string[]): NotePathIndex
     if (!byLower.has(lower)) byLower.set(lower, p)
   }
 
-  const sorted = [...notePaths].sort((a, b) => a.localeCompare(b))
+  const archiveDir = opts?.archiveDir
+  const sorted = [...notePaths].sort((a, b) => {
+    if (archiveDir) {
+      const aArchived = isArchivedPath(a, archiveDir)
+      const bArchived = isArchivedPath(b, archiveDir)
+      if (aArchived !== bArchived) return aArchived ? 1 : -1
+    }
+    return a.localeCompare(b)
+  })
   for (const p of sorted) {
     const fileName = p.slice(p.lastIndexOf('/') + 1).replace(/\.md$/i, '')
     const baseLower = fileName.toLowerCase()

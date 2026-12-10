@@ -34,6 +34,7 @@ test('工具清单不含按标题整节替换这类原语', async () => {
     const names = tools.map((t) => t.name).sort()
     assert.deepEqual(names, [
       'notes_append',
+      'notes_archive',
       'notes_backlinks',
       'notes_delete',
       'notes_frontmatter_set',
@@ -51,6 +52,9 @@ test('工具清单不含按标题整节替换这类原语', async () => {
       'notes_trash',
       'notes_write',
     ])
+    const archiveTool = tools.find((t) => t.name === 'notes_archive')
+    assert.equal(archiveTool?.annotations?.destructiveHint, true)
+    assert.equal(archiveTool?.annotations?.readOnlyHint, false)
     await server.close()
   } finally {
     sb.cleanup()
@@ -615,6 +619,96 @@ test('notes_snapshots 传 snapshotId 只读预览快照内容，不写盘不删�
     assert.equal(bigPreview.truncated, true)
     assert.equal(bigPreview.totalChars, huge.length)
     assert.equal((bigPreview.content as string).length, SNAPSHOT_PREVIEW_MAX_CHARS)
+
+    await server.close()
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('notes_archive 与查询工具 includeArchived / onlyArchived 完整闭环', async () => {
+  const sb = makeSandbox()
+  try {
+    sb.write('技术/旧笔记.md', '# 旧笔记\n#legacy 关键词-arc\n')
+    sb.write('技术/活跃.md', '# 活跃\n参考 [[旧笔记]]\n#active 关键词-arc\n')
+    const { client, server } = await connect({ root: sb.vault, snapshots: sb.snapshots })
+
+    // 归档：返回反链提醒并移入 Archive/
+    const archived = json(
+      await client.callTool({
+        name: 'notes_archive',
+        arguments: { path: '技术/旧笔记.md', action: 'archive' },
+      }),
+    )
+    assert.equal(archived.action, 'archive')
+    assert.equal(archived.from, '技术/旧笔记.md')
+    assert.equal(archived.to, 'Archive/技术/旧笔记.md')
+    assert.deepEqual(archived.backlinks, [{ path: '技术/活跃.md', kind: 'wikilink' }])
+
+    // 默认查询隐藏归档，includeArchived / onlyArchived 可见
+    const listDefault = json(await client.callTool({ name: 'notes_list', arguments: {} }))
+    assert.deepEqual(
+      (listDefault.notes as Array<{ path: string }>).map((n) => n.path),
+      ['技术/活跃.md'],
+    )
+    const listOnly = json(
+      await client.callTool({ name: 'notes_list', arguments: { onlyArchived: true } }),
+    )
+    assert.deepEqual(
+      (listOnly.notes as Array<{ path: string }>).map((n) => n.path),
+      ['Archive/技术/旧笔记.md'],
+    )
+
+    const searchDefault = json(
+      await client.callTool({ name: 'notes_search', arguments: { query: '关键词-arc' } }),
+    )
+    assert.deepEqual(
+      (searchDefault.hits as Array<{ path: string }>).map((h) => h.path),
+      ['技术/活跃.md'],
+    )
+    const searchAll = json(
+      await client.callTool({
+        name: 'notes_search',
+        arguments: { query: '关键词-arc', includeArchived: true },
+      }),
+    )
+    assert.deepEqual(
+      (searchAll.hits as Array<{ path: string }>).map((h) => h.path),
+      ['Archive/技术/旧笔记.md', '技术/活跃.md'],
+    )
+
+    const tagsDefault = json(await client.callTool({ name: 'notes_tags', arguments: {} }))
+    assert.deepEqual(
+      (tagsDefault.tags as Array<{ tag: string }>).map((t) => t.tag),
+      ['active'],
+    )
+    const tagsAll = json(
+      await client.callTool({ name: 'notes_tags', arguments: { includeArchived: true } }),
+    )
+    assert.deepEqual((tagsAll.tags as Array<{ tag: string }>).map((t) => t.tag).sort(), [
+      'active',
+      'legacy',
+    ])
+
+    // 直读归档笔记始终成功并返回 archived: true
+    const readArchived = json(
+      await client.callTool({
+        name: 'notes_read',
+        arguments: { path: 'Archive/技术/旧笔记.md' },
+      }),
+    )
+    assert.equal(readArchived.archived, true)
+
+    // 取消归档还原回原路径
+    const restored = json(
+      await client.callTool({
+        name: 'notes_archive',
+        arguments: { path: 'Archive/技术/旧笔记.md', action: 'unarchive' },
+      }),
+    )
+    assert.equal(restored.action, 'unarchive')
+    assert.equal(restored.to, '技术/旧笔记.md')
+    assert.equal(existsSync(join(sb.vault, '技术/旧笔记.md')), true)
 
     await server.close()
   } finally {

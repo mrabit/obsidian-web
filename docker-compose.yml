@@ -11,6 +11,7 @@ services:
     environment:
       - VAULT_PATH=/vault
       - SNAPSHOT_DIR=/snapshots
+      - ARCHIVE_DIR=${ARCHIVE_DIR:-Archive}
       - AUTH_TOKEN=${AUTH_TOKEN:-}
       - AUDIT_RETENTION_DAYS=${AUDIT_RETENTION_DAYS:-30}
     # 在 Linux/NAS 宿主机上按需取消注释并改为宿主机用户 UID:GID，避免新建文件属主为 root

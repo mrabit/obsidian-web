@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { join, relative, sep } from 'node:path'
+import { join, relative, resolve as resolvePath, sep } from 'node:path'
+import { effectiveIncludeArchived, isArchivedPath } from './archive-paths.ts'
 import { isExcluded, resolveDir } from './paths.ts'
-import { VaultError, listNotes, type VaultCtx } from './vault.ts'
+import { VaultError, archiveDirOf, listNotes, type VaultCtx } from './vault.ts'
 
 /** 正则长度上限，降低复杂模式带来的回溯风险 */
 const MAX_REGEX_LENGTH = 500
@@ -42,6 +43,7 @@ export interface SearchOptions {
   contextLines?: number
   limit?: number
   dir?: string
+  includeArchived?: boolean
   /** 默认 auto：内容搜索优先走 ripgrep，不可用时回退纯 JS */
   engine?: 'auto' | 'rg' | 'js'
   /** 覆盖 ripgrep 可执行文件路径（主要用于测试） */
@@ -177,12 +179,17 @@ function searchWithJs(
     contextLines: number
     limit: number
     dir?: string
+    includeArchived: boolean
   },
 ): SearchHit[] {
   const matcher = buildMatcher(opts.query, opts.regex, opts.ignoreCase)
   const hits: SearchHit[] = []
 
-  for (const note of listNotes(ctx, { dir: opts.dir, limit: 50_000 })) {
+  for (const note of listNotes(ctx, {
+    dir: opts.dir,
+    includeArchived: opts.includeArchived,
+    limit: 50_000,
+  })) {
     if (hits.length >= opts.limit) break
     if (opts.pathOnly) {
       if (matcher(note.path)) hits.push({ path: note.path })
@@ -247,8 +254,10 @@ export function createRgCollector(opts: {
   vaultRoot: string
   contextLines: number
   limit: number
+  excludeArchiveDir?: string
   onLimitReached?: () => void
 }) {
+  const vaultRootAbs = resolvePath(opts.vaultRoot)
   const hits: SearchHit[] = []
   let currentRel: string | null = null
   let currentExcluded = false
@@ -306,10 +315,15 @@ export function createRgCollector(opts: {
     if (ev.type === 'begin') {
       flush()
       const rawPath = ev.data?.path?.text ?? ''
-      const rel = relative(opts.vaultRoot, rawPath).split(sep).join('/')
+      const resolvedPath = rawPath ? resolvePath(vaultRootAbs, rawPath) : ''
+      const rel = resolvedPath ? relative(vaultRootAbs, resolvedPath).split(sep).join('/') : ''
       currentRel = rel
-      // 二次兜底校验：防止区分大小写文件系统上 .OBSIDIAN 等目录绕过 glob
-      currentExcluded = !rel || rel.startsWith('../') || isExcluded(rel)
+      // 二次兜底校验：防止区分大小写文件系统上 .OBSIDIAN 等目录或含元字符的归档目录绕过 glob
+      currentExcluded =
+        !rel ||
+        rel.startsWith('../') ||
+        isExcluded(rel) ||
+        (opts.excludeArchiveDir !== undefined && isArchivedPath(rel, opts.excludeArchiveDir))
       return
     }
     if (ev.type === 'end') {
@@ -372,6 +386,7 @@ function searchWithRg(
     rgBin?: string
     signal?: AbortSignal
     timeoutMs?: number
+    excludeArchiveDir?: string
   },
 ): Promise<SearchHit[]> {
   if (opts.regex && opts.query.length > MAX_REGEX_LENGTH) {
@@ -381,7 +396,10 @@ function searchWithRg(
     throw new SearchAbortedError()
   }
 
-  const bin = opts.rgBin ?? 'rg'
+  const vaultRootAbs = resolvePath(ctx.root)
+  const startTarget = relative(vaultRootAbs, resolvePath(startDir)).split(sep).join('/') || '.'
+  const rawBin = opts.rgBin ?? 'rg'
+  const bin = rawBin.includes('/') || rawBin.includes('\\') ? resolvePath(rawBin) : rawBin
   const args: string[] = [
     '--json',
     '--no-config',
@@ -399,13 +417,16 @@ function searchWithRg(
     '--iglob',
     '!**/.trash/**',
   ]
+  if (opts.excludeArchiveDir && !/[*?[\]{}!]/.test(opts.excludeArchiveDir)) {
+    args.push('--iglob', `!${opts.excludeArchiveDir}/**`)
+  }
   if (!opts.regex) args.push('-F')
   if (opts.ignoreCase) args.push('-i')
   if (opts.contextLines > 0) args.push('-C', String(opts.contextLines))
-  args.push('-e', opts.query, '--', startDir)
+  args.push('-e', opts.query, '--', startTarget)
 
   return new Promise<SearchHit[]>((resolve, reject) => {
-    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(bin, args, { cwd: vaultRootAbs, stdio: ['ignore', 'pipe', 'pipe'] })
     let stdoutBuf = ''
     let stderr = ''
     let settled = false
@@ -449,9 +470,10 @@ function searchWithRg(
     }
 
     const collector = createRgCollector({
-      vaultRoot: ctx.root,
+      vaultRoot: vaultRootAbs,
       contextLines: opts.contextLines,
       limit: opts.limit,
+      excludeArchiveDir: opts.excludeArchiveDir,
       onLimitReached: () => {
         child.kill('SIGTERM')
       },
@@ -521,6 +543,14 @@ export async function searchNotes(ctx: VaultCtx, opts: SearchOptions): Promise<S
   const pathOnly = Boolean(opts.pathOnly)
   const ignoreCase = Boolean(opts.ignoreCase)
   const engine = opts.engine ?? 'auto'
+  const archiveDir = archiveDirOf(ctx)
+
+  const startDir = opts.dir ? resolveDir(ctx.root, opts.dir) : ctx.root
+  const startRel = relative(ctx.root, startDir).split(sep).join('/')
+  const includeArchived = effectiveIncludeArchived(
+    { includeArchived: opts.includeArchived, dir: startRel || undefined },
+    archiveDir,
+  )
 
   if (pathOnly || engine === 'js') {
     if (opts.signal?.aborted) throw new SearchAbortedError()
@@ -532,10 +562,10 @@ export async function searchNotes(ctx: VaultCtx, opts: SearchOptions): Promise<S
       contextLines,
       limit,
       dir: opts.dir,
+      includeArchived,
     })
   }
 
-  const startDir = opts.dir ? resolveDir(ctx.root, opts.dir) : ctx.root
   if (!existsSync(startDir) || !statSync(startDir).isDirectory()) {
     throw new VaultError(`目录不存在或不是目录: ${opts.dir ?? '.'}`)
   }
@@ -550,6 +580,7 @@ export async function searchNotes(ctx: VaultCtx, opts: SearchOptions): Promise<S
       contextLines,
       limit,
       dir: opts.dir,
+      includeArchived,
     })
   }
 
@@ -563,6 +594,7 @@ export async function searchNotes(ctx: VaultCtx, opts: SearchOptions): Promise<S
       rgBin: opts.rgBin,
       signal: opts.signal,
       timeoutMs: opts.timeoutMs,
+      excludeArchiveDir: includeArchived ? undefined : archiveDir,
     })
   } catch (err) {
     if (err instanceof RgUnavailableError && engine === 'auto') {
@@ -575,6 +607,7 @@ export async function searchNotes(ctx: VaultCtx, opts: SearchOptions): Promise<S
         contextLines,
         limit,
         dir: opts.dir,
+        includeArchived,
       })
     }
     throw err

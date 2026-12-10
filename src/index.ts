@@ -12,7 +12,7 @@ try {
   process.exit(1)
 }
 
-const { vaultRoot, snapshots, port, host, authToken, auditRetentionDays } = config
+const { vaultRoot, snapshots, archiveDir, port, host, authToken, auditRetentionDays } = config
 
 if (!authToken) {
   console.error('[obsidian-web] 未设置 AUTH_TOKEN，服务将不校验身份。')
@@ -22,6 +22,7 @@ if (!authToken) {
 const server = await startHttpServer({
   root: vaultRoot,
   snapshots,
+  archiveDir,
   port,
   host,
   authToken,
@@ -30,6 +31,7 @@ const server = await startHttpServer({
 
 console.log(`[obsidian-web] vault=${vaultRoot}`)
 console.log(`[obsidian-web] snapshots=${snapshots}`)
+console.log(`[obsidian-web] archive=${archiveDir}`)
 console.log(
   auditRetentionDays > 0
     ? `[obsidian-web] audit=${join(snapshots, AUDIT_SUBDIR)} (retention: ${auditRetentionDays}d)`

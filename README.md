@@ -1,6 +1,6 @@
 # obsidian-web
 
-![Version](https://img.shields.io/badge/version-1.6.0-6c5ce7)
+![Version](https://img.shields.io/badge/version-1.7.0-6c5ce7)
 ![License](https://img.shields.io/badge/license-MIT-2ea44f)
 ![Node](https://img.shields.io/badge/node-%3E%3D22.5-339933)
 ![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-0284c7)
@@ -30,9 +30,9 @@
 ## 核心亮点
 
 - **无头直连文件**：纯本地文件系统读写，无需启动 Obsidian 桌面端，单容器同时提供 `/mcp` 与 Web 预览。
-- **AI 写入安全护栏**：写前快照（存于 Vault 外）、原子落盘、ETag 乐观锁、唯一命中替换、整篇缩小 >50% 拦截、软删除进回收站，配套白名单脱敏审计日志。
+- **AI 写入安全护栏**：写前快照（存于 Vault 外）、原子落盘、ETag 乐观锁、唯一命中替换、整篇缩小 >50% 拦截、无侵入独立目录归档（`notes_archive`）、软删除进回收站，配套白名单脱敏审计日志。
 - **原生体验的只读 Web 预览器**：
-  - **三栏阅读 & 响应式**：文件树 / 全文搜索 / 标签面板、正文 + Frontmatter 属性、右栏局部图谱 + ScrollSpy 大纲；支持暗/浅双主题与桌面 / 平板 / 移动端（≤768px 抽屉）三档断点。
+  - **三栏阅读 & 响应式**：文件树 / 全文搜索 / 标签面板（含「显示归档」切换开关与计数角标）、正文 + Frontmatter 属性（归档笔记带「已归档」徽章）、右栏局部图谱 + ScrollSpy 大纲；支持暗/浅双主题与桌面 / 平板 / 移动端（≤768px 抽屉）三档断点。
   - **全局与局部关系图谱**：零额外运行时依赖的 Canvas 四叉树力导向图谱（`Cmd/Ctrl+G` 切换全屏），支持目录自动配色、悬停高亮、1/2 跳局部视图、标签关联开关与偏好记忆。
   - **常用 Obsidian 语法**：支持 `[[双链]]`、`![[嵌入]]`（图片白名单直出 + 协商缓存）、站内相对链接、Callout、代码块高亮、`#标签`（含 `parent/child` 层级展开）与反向链接；搜索可精准定位并高亮代码行、表格、Frontmatter 与折叠 Callout（不解析 `$...$` 数学公式，避免脚本环境变量被误渲染）。
   - **实时同步与降级**：MCP 写入毫秒级 SSE 推送，有在线客户端时按需轮询兜底外部改盘，断连自动降级短轮询。
@@ -83,7 +83,7 @@ curl http://127.0.0.1:3000/healthz
 }
 ```
 
-### 工具一览（17 个）
+### 工具一览（18 个）
 
 所有工具均声明 MCP `annotations`（`readOnlyHint` / `destructiveHint`），便于客户端按风险分级确认：
 
@@ -91,7 +91,7 @@ curl http://127.0.0.1:3000/healthz
 | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | **只读**（`readOnlyHint: true`）        | `notes_list`、`notes_read`、`notes_map`、`notes_search`、`notes_tags`、`notes_backlinks`、`notes_snapshots`（传 `snapshotId` 只读预览快照内容） |
 | **可回滚写入**（`readOnlyHint: false`） | `notes_replace`、`notes_replace_lines`、`notes_append`、`notes_frontmatter_set`、`notes_restore`、`notes_trash`                                 |
-| **破坏性**（`destructiveHint: true`）   | `notes_write`、`notes_move`、`notes_delete`、`notes_snapshots_prune`                                                                            |
+| **破坏性**（`destructiveHint: true`）   | `notes_write`、`notes_move`、`notes_archive`、`notes_delete`、`notes_snapshots_prune`                                                           |
 
 ## 写入安全模型
 
@@ -115,31 +115,32 @@ curl http://127.0.0.1:3000/healthz
 | `VAULT_HOST_PATH`      | `./vault`    | 仅 Docker Compose `.env` 插值用：宿主机 Vault 路径（挂载至容器 `/vault`）                       |
 | `VAULT_PATH`           | `/vault`     | 进程内 Vault 根目录，不存在则启动失败                                                           |
 | `SNAPSHOT_DIR`         | `/snapshots` | 快照、回收站与审计日志目录，**必须位于 Vault 之外**                                             |
+| `ARCHIVE_DIR`          | `Archive`    | Vault 内归档目录名（相对 Vault 根，可设为 `归档` 等，支持多层相对路径，禁止保留目录与软链逃逸） |
 | `PORT`                 | `3000`       | 进程监听端口（容器内默认固定 `3000`，本地非 Docker 启动时可直接修改）                           |
 | `HOST`                 | `0.0.0.0`    | 进程监听地址                                                                                    |
 | `AUTH_TOKEN`           | 无           | 设置后 `/mcp` 与 `/mcp/` 强制校验 `Authorization: Bearer <token>`；未设则不校验身份             |
 | `AUDIT_RETENTION_DAYS` | `30`         | MCP 审计日志保留天数（`0–3650`）；落盘于 `SNAPSHOT_DIR/audit/YYYY-MM-DD.jsonl`，`0` 仅写 stdout |
 
-> Docker Compose 模式下，`.env` 仅参与 `HOST_BIND`、`HOST_PORT`、`VAULT_HOST_PATH`、`AUTH_TOKEN`、`AUDIT_RETENTION_DAYS` 五个变量的插值；容器默认启用 `init`、`read_only`、`cap_drop: ALL`、`no-new-privileges` 与 JSON 日志轮转（Linux/NAS 按需在 `docker-compose.yml` 取消注释 `user` 映射宿主机 UID:GID）。修改容器内路径或进程监听配置请直接调整 `docker-compose.yml`。
+> Docker Compose 模式下，`.env` 仅参与 `HOST_BIND`、`HOST_PORT`、`VAULT_HOST_PATH`、`ARCHIVE_DIR`、`AUTH_TOKEN`、`AUDIT_RETENTION_DAYS` 六个变量的插值；容器默认启用 `init`、`read_only`、`cap_drop: ALL`、`no-new-privileges` 与 JSON 日志轮转（Linux/NAS 按需在 `docker-compose.yml` 取消注释 `user` 映射宿主机 UID:GID）。修改容器内路径或进程监听配置请直接调整 `docker-compose.yml`。
 
 <details>
 <summary><strong>HTTP 路由与只读 API</strong></summary>
 
-| 路径                            | 方法   | 说明                                                                         |
-| ------------------------------- | ------ | ---------------------------------------------------------------------------- |
-| `/`、`/index.html`、`/assets/*` | `GET`  | 只读 Web 预览器静态资源（笔记导航 `/?note=<path>`，全局图谱 `/?view=graph`） |
-| `/api/notes`                    | `GET`  | 列出 Vault 中所有笔记元数据                                                  |
-| `/api/note?path=...`            | `GET`  | 读取单篇笔记内容、Frontmatter 与 ETag（支持 `If-None-Match` 返回 `304`）     |
-| `/api/search?q=...`             | `GET`  | 字面量全文或路径搜索（支持 `mode=content\|path`、`ignoreCase=0` 区分大小写） |
-| `/api/tags`                     | `GET`  | 全库标签倒排索引（tag、篇数、笔记路径），带盘上签名缓存                      |
-| `/api/tags?tag=...`             | `GET`  | 按标签展开笔记路径，父标签命中自身与所有 `parent/child` 子标签               |
-| `/api/asset?path=...`           | `GET`  | 只读读取 vault 内附件（图片扩展名白名单 + 32MB 上限 + etag 协商缓存）        |
-| `/api/asset?name=...`           | `GET`  | 按文件名全库搜索附件（服务 `![[a.png]]` 嵌入；跳过保留目录与符号链接）       |
-| `/api/backlinks?path=...`       | `GET`  | 列出指向该笔记的反向链接（双链、嵌入与站内 markdown 相对链接）               |
-| `/api/graph`                    | `GET`  | 全库关系图谱（笔记、未创建双链、标签节点与有向边，支持 `If-None-Match` 304） |
-| `/api/events`                   | `GET`  | SSE 实时变更事件流（`ready` / `change` / `ping`）                            |
-| `/mcp`、`/mcp/`                 | `POST` | 无状态 Streamable HTTP MCP 端点（配置 `AUTH_TOKEN` 时强制 Bearer 鉴权）      |
-| `/healthz`                      | `GET`  | 免鉴权健康检查（返回状态、版本号、工具数与运行时长）                         |
+| 路径                            | 方法   | 说明                                                                                                |
+| ------------------------------- | ------ | --------------------------------------------------------------------------------------------------- |
+| `/`、`/index.html`、`/assets/*` | `GET`  | 只读 Web 预览器静态资源（笔记导航 `/?note=<path>`，全局图谱 `/?view=graph`）                        |
+| `/api/notes`                    | `GET`  | 列出 Vault 笔记元数据（默认排除归档，支持 `includeArchived=1`，附 `archivedCount` 与 `archiveDir`） |
+| `/api/note?path=...`            | `GET`  | 读取单篇笔记内容、Frontmatter、ETag 与 `archived` 标记（直链可读归档，支持 `If-None-Match` 304）    |
+| `/api/search?q=...`             | `GET`  | 字面量全文或路径搜索（支持 `mode=content\|path`、`ignoreCase=0`、`includeArchived=1`）              |
+| `/api/tags`                     | `GET`  | 全库标签倒排索引（支持 `includeArchived=1`），带盘上签名缓存                                        |
+| `/api/tags?tag=...`             | `GET`  | 按标签展开笔记路径，父标签命中自身与所有 `parent/child` 子标签（支持 `includeArchived=1`）          |
+| `/api/asset?path=...`           | `GET`  | 只读读取 vault 内附件（图片扩展名白名单 + 32MB 上限 + etag 协商缓存）                               |
+| `/api/asset?name=...`           | `GET`  | 按文件名全库搜索附件（服务 `![[a.png]]` 嵌入；跳过保留目录与符号链接）                              |
+| `/api/backlinks?path=...`       | `GET`  | 列出指向该笔记的反向链接（双链、嵌入与站内 markdown 相对链接，支持 `includeArchived=1`）            |
+| `/api/graph`                    | `GET`  | 全库关系图谱（支持 `includeArchived=1` 双视图独立 `If-None-Match` 304）                             |
+| `/api/events`                   | `GET`  | SSE 实时变更事件流（`ready` / `change` / `ping`）                                                   |
+| `/mcp`、`/mcp/`                 | `POST` | 无状态 Streamable HTTP MCP 端点（配置 `AUTH_TOKEN` 时强制 Bearer 鉴权）                             |
+| `/healthz`                      | `GET`  | 免鉴权健康检查（返回状态、版本号、工具数与运行时长）                                                |
 
 </details>
 

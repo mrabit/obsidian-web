@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -17,6 +17,7 @@ const PKG_VERSION: string = JSON.parse(
 const SERVER_ENV_KEYS = [
   'VAULT_PATH',
   'SNAPSHOT_DIR',
+  'ARCHIVE_DIR',
   'HOST',
   'PORT',
   'AUTH_TOKEN',
@@ -148,7 +149,7 @@ test('E2E: dist/index.js 完整工作流（鉴权、建读改搜、快照还原�
     }
     assert.equal(health.status, 'ok')
     assert.equal(health.version, PKG_VERSION)
-    assert.equal(health.tools, 17)
+    assert.equal(health.tools, 18)
 
     // 2. 无 token 访问 /mcp 被 401 拒绝
     const unauth = await fetch(`${proc.baseUrl}/mcp`, {
@@ -588,6 +589,86 @@ test('E2E: dist/index.js 同时提供 Web 只读预览、实时 SSE 推送，并
     const exitCode = await proc.stop()
     assert.equal(exitCode, 0)
     sseAbort.abort()
+  } finally {
+    await proc?.stop()
+    sb.cleanup()
+  }
+})
+
+test('E2E：自定义 ARCHIVE_DIR 下 MCP 归档/取消归档与 Web 只读 API 完整联动', async () => {
+  const sb = makeSandbox()
+  let proc: RunningProcess | null = null
+  try {
+    sb.write('技术/旧方案.md', '# 旧方案\n#legacy 归档关键词\n')
+    sb.write('技术/主文档.md', '# 主文档\n引用 [[旧方案]]\n')
+    const authToken = 'e2e-archive-token'
+    proc = await startDistServer({
+      VAULT_PATH: sb.vault,
+      SNAPSHOT_DIR: sb.snapshots,
+      HOST: '127.0.0.1',
+      PORT: '0',
+      AUTH_TOKEN: authToken,
+      ARCHIVE_DIR: '归档',
+    })
+
+    const client = new Client({ name: 'e2e-archive-client', version: '0.0.0' })
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`${proc.baseUrl}/mcp/`), {
+        requestInit: { headers: { Authorization: `Bearer ${authToken}` } },
+      }),
+    )
+    try {
+      const archived = parseToolJson(
+        await client.callTool({
+          name: 'notes_archive',
+          arguments: { path: '技术/旧方案.md', action: 'archive' },
+        }),
+      )
+      assert.equal(archived.to, '归档/技术/旧方案.md')
+      assert.deepEqual(archived.backlinks, [{ path: '技术/主文档.md', kind: 'wikilink' }])
+
+      const notesDefault = (await (await fetch(`${proc.baseUrl}/api/notes`)).json()) as {
+        notes: Array<{ path: string }>
+        archivedCount: number
+        archiveDir: string
+      }
+      assert.deepEqual(
+        notesDefault.notes.map((n) => n.path),
+        ['技术/主文档.md'],
+      )
+      assert.equal(notesDefault.archivedCount, 1)
+      assert.equal(notesDefault.archiveDir, '归档')
+
+      const notesAll = (await (
+        await fetch(`${proc.baseUrl}/api/notes?includeArchived=1`)
+      ).json()) as { notes: Array<{ path: string }> }
+      assert.deepEqual(
+        notesAll.notes.map((n) => n.path),
+        ['归档/技术/旧方案.md', '技术/主文档.md'],
+      )
+
+      const noteDirect = (await (
+        await fetch(`${proc.baseUrl}/api/note?path=${encodeURIComponent('归档/技术/旧方案.md')}`)
+      ).json()) as { archived: boolean }
+      assert.equal(noteDirect.archived, true)
+
+      const restored = parseToolJson(
+        await client.callTool({
+          name: 'notes_archive',
+          arguments: { path: '归档/技术/旧方案.md', action: 'unarchive' },
+        }),
+      )
+      assert.equal(restored.to, '技术/旧方案.md')
+      assert.equal(existsSync(join(sb.vault, '归档/技术')), false)
+      assert.equal(existsSync(join(sb.vault, '归档')), true)
+
+      const notesAfter = (await (await fetch(`${proc.baseUrl}/api/notes`)).json()) as {
+        archivedCount: number
+      }
+      assert.equal(notesAfter.archivedCount, 0)
+    } finally {
+      await client.close()
+    }
   } finally {
     await proc?.stop()
     sb.cleanup()

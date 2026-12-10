@@ -1,4 +1,5 @@
 import { extname } from 'node:path'
+import { isArchivedPath } from './archive-paths.ts'
 import { resolveRawLink } from './backlinks.ts'
 import { etagOf } from './hash.ts'
 import {
@@ -8,7 +9,7 @@ import {
   type VaultNoteIndexState,
 } from './note-index.ts'
 import type { NoteLinkKind } from './note-links.ts'
-import type { VaultCtx } from './vault.ts'
+import { archiveDirOf, type VaultCtx } from './vault.ts'
 
 export type GraphNodeKind = 'note' | 'unresolved' | 'tag'
 
@@ -20,10 +21,12 @@ export interface GraphNode {
   /** 展示名：笔记去掉 `.md`；悬空保留首次出现的原目标名；标签带 `#` 前缀 */
   label: string
   kind: GraphNodeKind
-  /** 笔记节点按顶层目录分组（根目录笔记为空串），用于按目录自动着色 */
+  /** 笔记节点按顶层目录分组（根目录笔记与归档笔记为空串），用于按目录自动着色 */
   group: string
   /** 全图视角下的关联边数（前端过滤后会按可见边动态重算） */
   degree: number
+  /** 仅归档笔记节点为 true（活跃节点省略） */
+  archived?: boolean
 }
 
 export interface GraphEdge {
@@ -122,17 +125,27 @@ function normalizeUnresolvedTarget(rawTarget: string): string | null {
   return withoutMd || null
 }
 
-function computeVaultGraph(state: VaultNoteIndexState): VaultGraph {
-  const { sortedPaths: allNotePaths, pathIndex } = getVaultPathIndex(state)
+function computeVaultGraph(
+  state: VaultNoteIndexState,
+  archiveDir: string,
+  includeArchived: boolean,
+): VaultGraph {
+  const { sortedPaths: allNotePaths, pathIndex } = getVaultPathIndex(state, {
+    archiveDir,
+    includeArchived,
+  })
 
   const nodeMap = new Map<string, GraphNode>()
   for (const relPath of allNotePaths) {
+    const archived = includeArchived && isArchivedPath(relPath, archiveDir)
     nodeMap.set(relPath, {
       id: relPath,
       label: noteLabel(relPath),
       kind: 'note',
-      group: topFolderGroup(relPath),
+      // 归档节点 group 固定置空，避免开启「显示归档」时把 Archive 插入目录色板导致活跃目录整体换色
+      group: archived ? '' : topFolderGroup(relPath),
       degree: 0,
+      ...(archived ? { archived: true } : {}),
     })
   }
 
@@ -215,9 +228,17 @@ function computeVaultGraph(state: VaultNoteIndexState): VaultGraph {
  * 构建整个 vault 的关系图谱数据（笔记节点 + 悬空双链节点 + 标签节点 + 有向边）。
  * 复用 `note-index.ts` 的单一按文件增量缓存与 revision 派生缓存，节点与边均确定性排序以保证 ETag 稳定。
  */
-export function buildVaultGraph(ctx: VaultCtx): VaultGraph {
+export function buildVaultGraph(
+  ctx: VaultCtx,
+  opts: { includeArchived?: boolean } = {},
+): VaultGraph {
+  const archiveDir = archiveDirOf(ctx)
+  const includeArchived = opts.includeArchived ?? false
+  const cacheKey = `graph:${archiveDir.toLowerCase()}:${includeArchived ? 'all' : 'active'}`
   const state = syncVaultNoteIndex(ctx)
-  const cached = getDerivedView<VaultGraph>(state, 'graph', computeVaultGraph)
+  const cached = getDerivedView<VaultGraph>(state, cacheKey, (s) =>
+    computeVaultGraph(s, archiveDir, includeArchived),
+  )
   return {
     nodes: cached.nodes.map((n) => ({ ...n })),
     edges: cached.edges.map((e) => ({ ...e })),
@@ -227,10 +248,20 @@ export function buildVaultGraph(ctx: VaultCtx): VaultGraph {
 /**
  * 构建并缓存序列化后的图谱 JSON 与 ETag，供 `/api/graph` 在无变动时 O(1) 完成 304 协商。
  */
-export function buildVaultGraphSerialized(ctx: VaultCtx): SerializedVaultGraph {
+export function buildVaultGraphSerialized(
+  ctx: VaultCtx,
+  opts: { includeArchived?: boolean } = {},
+): SerializedVaultGraph {
+  const archiveDir = archiveDirOf(ctx)
+  const includeArchived = opts.includeArchived ?? false
+  const scope = includeArchived ? 'all' : 'active'
+  const graphKey = `graph:${archiveDir.toLowerCase()}:${scope}`
+  const serKey = `graphSerialized:${archiveDir.toLowerCase()}:${scope}`
   const state = syncVaultNoteIndex(ctx)
-  return getDerivedView<SerializedVaultGraph>(state, 'graphSerialized', (s) => {
-    const graph = getDerivedView<VaultGraph>(s, 'graph', computeVaultGraph)
+  return getDerivedView<SerializedVaultGraph>(state, serKey, (s) => {
+    const graph = getDerivedView<VaultGraph>(s, graphKey, (st) =>
+      computeVaultGraph(st, archiveDir, includeArchived),
+    )
     const body = JSON.stringify(graph)
     return { body, etag: etagOf(body) }
   })

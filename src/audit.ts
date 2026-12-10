@@ -252,6 +252,8 @@ export function summarizeToolArgs(
         dir: strOf(args.dir),
         glob: strOf(args.glob),
         limit: numOf(args.limit),
+        includeArchived: boolOf(args.includeArchived),
+        onlyArchived: boolOf(args.onlyArchived),
       })
     case 'notes_read':
       return cleanObject({
@@ -260,9 +262,13 @@ export function summarizeToolArgs(
         endLine: numOf(args.endLine),
       })
     case 'notes_map':
-    case 'notes_backlinks':
     case 'notes_delete':
       return cleanObject({ path: strOf(args.path) })
+    case 'notes_backlinks':
+      return cleanObject({
+        path: strOf(args.path),
+        includeArchived: boolOf(args.includeArchived),
+      })
     case 'notes_search':
       return cleanObject({
         query: strOf(args.query, MAX_QUERY_PREVIEW),
@@ -272,9 +278,13 @@ export function summarizeToolArgs(
         contextLines: numOf(args.contextLines),
         dir: strOf(args.dir),
         limit: numOf(args.limit),
+        includeArchived: boolOf(args.includeArchived),
       })
     case 'notes_tags':
-      return cleanObject({ tag: strOf(args.tag) })
+      return cleanObject({
+        tag: strOf(args.tag),
+        includeArchived: boolOf(args.includeArchived),
+      })
     case 'notes_replace':
       return cleanObject({
         path: strOf(args.path),
@@ -332,6 +342,11 @@ export function summarizeToolArgs(
       return cleanObject({
         from: strOf(args.from),
         to: strOf(args.to),
+      })
+    case 'notes_archive':
+      return cleanObject({
+        path: strOf(args.path),
+        action: strOf(args.action, MAX_SHORT_TOKEN_LEN),
       })
     case 'notes_snapshots':
       return cleanObject({
@@ -409,6 +424,13 @@ export function summarizeToolResult(
       })
     case 'notes_move':
       return cleanObject({ from: strOf(r.from), to: strOf(r.to) })
+    case 'notes_archive':
+      return cleanObject({
+        action: strOf(r.action, MAX_SHORT_TOKEN_LEN),
+        from: strOf(r.from),
+        to: strOf(r.to),
+        backlinksCount: Array.isArray(r.backlinks) ? r.backlinks.length : undefined,
+      })
     case 'notes_delete':
       return cleanObject({ path: strOf(r.path), trashPath: strOf(r.trashPath) })
     case 'notes_snapshots':

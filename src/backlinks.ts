@@ -11,7 +11,7 @@ import {
   type NotePathIndex,
   type RawNoteLink,
 } from './note-links.ts'
-import type { VaultCtx } from './vault.ts'
+import { archiveDirOf, type VaultCtx } from './vault.ts'
 
 /** 反链条目：谁（path）通过什么语法（kind）指向了目标笔记 */
 export interface BacklinkEntry {
@@ -53,41 +53,44 @@ export function resolveRawLink(
  * 找出所有指向 targetPath 的笔记。`[[双链]]`、`![[嵌入]]` 与站内 markdown 相对链接都算，
  * 按 Obsidian 语义大小写不敏感、短名可命中。复用 revision 级反向邻接表缓存，无变动时 O(1) 查询。
  */
-export function findBacklinks(ctx: VaultCtx, targetPath: string): BacklinkEntry[] {
+export function findBacklinks(
+  ctx: VaultCtx,
+  targetPath: string,
+  opts: { includeArchived?: boolean } = {},
+): BacklinkEntry[] {
+  const archiveDir = archiveDirOf(ctx)
+  const includeArchived = opts.includeArchived ?? false
+  const cacheKey = `backlinks:${archiveDir.toLowerCase()}:${includeArchived ? 'all' : 'active'}`
   const state = syncVaultNoteIndex(ctx)
-  const backlinksByTarget = getDerivedView<Map<string, BacklinkEntry[]>>(
-    state,
-    'backlinks',
-    (s) => {
-      const { sortedPaths, pathIndex } = getVaultPathIndex(s)
-      const buckets = new Map<string, { seen: Set<string>; list: BacklinkEntry[] }>()
-      for (const sourcePath of sortedPaths) {
-        const entry = s.notes.get(sourcePath)
-        if (!entry) continue
-        for (const link of entry.links) {
-          const resolved = resolveRawLink(link, sourcePath, pathIndex)
-          if (resolved === null) continue
-          const targetLower = resolved.toLowerCase()
-          let bucket = buckets.get(targetLower)
-          if (!bucket) {
-            bucket = { seen: new Set(), list: [] }
-            buckets.set(targetLower, bucket)
-          }
-          const dedupeKey = `${sourcePath}\0${link.kind}`
-          if (!bucket.seen.has(dedupeKey)) {
-            bucket.seen.add(dedupeKey)
-            bucket.list.push({ path: sourcePath, kind: link.kind })
-          }
+  const backlinksByTarget = getDerivedView<Map<string, BacklinkEntry[]>>(state, cacheKey, (s) => {
+    const { sortedPaths, pathIndex } = getVaultPathIndex(s, { archiveDir, includeArchived })
+    const buckets = new Map<string, { seen: Set<string>; list: BacklinkEntry[] }>()
+    for (const sourcePath of sortedPaths) {
+      const entry = s.notes.get(sourcePath)
+      if (!entry) continue
+      for (const link of entry.links) {
+        const resolved = resolveRawLink(link, sourcePath, pathIndex)
+        if (resolved === null) continue
+        const targetLower = resolved.toLowerCase()
+        let bucket = buckets.get(targetLower)
+        if (!bucket) {
+          bucket = { seen: new Set(), list: [] }
+          buckets.set(targetLower, bucket)
+        }
+        const dedupeKey = `${sourcePath}\0${link.kind}`
+        if (!bucket.seen.has(dedupeKey)) {
+          bucket.seen.add(dedupeKey)
+          bucket.list.push({ path: sourcePath, kind: link.kind })
         }
       }
-      const result = new Map<string, BacklinkEntry[]>()
-      for (const [targetLower, bucket] of buckets) {
-        bucket.list.sort((a, b) => a.path.localeCompare(b.path) || a.kind.localeCompare(b.kind))
-        result.set(targetLower, bucket.list)
-      }
-      return result
-    },
-  )
+    }
+    const result = new Map<string, BacklinkEntry[]>()
+    for (const [targetLower, bucket] of buckets) {
+      bucket.list.sort((a, b) => a.path.localeCompare(b.path) || a.kind.localeCompare(b.kind))
+      result.set(targetLower, bucket.list)
+    }
+    return result
+  })
 
   const hits = backlinksByTarget.get(targetPath.toLowerCase())
   return hits ? hits.map((e) => ({ ...e })) : []

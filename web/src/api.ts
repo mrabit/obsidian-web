@@ -1,7 +1,15 @@
+import { DEFAULT_ARCHIVE_DIR } from '../../src/archive-paths.ts'
+
 export interface NoteListItem {
   path: string
   bytes: number
   mtime: string
+}
+
+export interface FetchNotesResult {
+  notes: NoteListItem[]
+  archivedCount: number
+  archiveDir: string
 }
 
 export interface NoteHeading {
@@ -15,6 +23,7 @@ export interface NotePayload {
   etag: string
   size: number
   totalLines: number
+  archived?: boolean
   content: string
   frontmatter: Record<string, unknown>
   outline: NoteHeading[]
@@ -43,6 +52,7 @@ export interface GraphNodeItem {
   kind: GraphNodeKind
   group: string
   degree: number
+  archived?: boolean
 }
 
 export interface GraphEdgeItem {
@@ -249,11 +259,31 @@ export function isAbortError(err: unknown): boolean {
   )
 }
 
-export async function fetchNotes(signal?: AbortSignal): Promise<NoteListItem[]> {
-  const res = await fetch('/api/notes', { cache: 'no-store', signal })
+export async function fetchNotesOverview(opts?: {
+  includeArchived?: boolean
+  signal?: AbortSignal
+}): Promise<FetchNotesResult> {
+  const url = opts?.includeArchived ? '/api/notes?includeArchived=1' : '/api/notes'
+  const res = await fetch(url, { cache: 'no-store', signal: opts?.signal })
   if (!res.ok) throw new Error(`加载笔记列表失败 (${res.status})`)
-  const data = (await res.json()) as { notes: NoteListItem[] }
-  return data.notes
+  const data = (await res.json()) as {
+    notes: NoteListItem[]
+    archivedCount?: unknown
+    archiveDir?: unknown
+  }
+  return {
+    notes: data.notes,
+    archivedCount: typeof data.archivedCount === 'number' ? data.archivedCount : 0,
+    archiveDir:
+      typeof data.archiveDir === 'string' && data.archiveDir
+        ? data.archiveDir
+        : DEFAULT_ARCHIVE_DIR,
+  }
+}
+
+export async function fetchNotes(signal?: AbortSignal): Promise<NoteListItem[]> {
+  const { notes } = await fetchNotesOverview({ signal })
+  return notes
 }
 
 export async function fetchNote(
@@ -284,15 +314,24 @@ export async function fetchNote(
   return { status: 'ok', note }
 }
 
-export async function fetchTags(signal?: AbortSignal): Promise<TagEntryItem[]> {
-  const res = await fetch('/api/tags', { cache: 'no-store', signal })
+export async function fetchTags(
+  signal?: AbortSignal,
+  includeArchived = false,
+): Promise<TagEntryItem[]> {
+  const url = includeArchived ? '/api/tags?includeArchived=1' : '/api/tags'
+  const res = await fetch(url, { cache: 'no-store', signal })
   if (!res.ok) throw new Error(`加载标签失败 (${res.status})`)
   const data = (await res.json()) as { tags: TagEntryItem[] }
   return data.tags
 }
 
-export async function fetchBacklinks(path: string, signal?: AbortSignal): Promise<BacklinkItem[]> {
-  const res = await fetch(`/api/backlinks?path=${encodeURIComponent(path)}`, {
+export async function fetchBacklinks(
+  path: string,
+  signal?: AbortSignal,
+  includeArchived = false,
+): Promise<BacklinkItem[]> {
+  const suffix = includeArchived ? '&includeArchived=1' : ''
+  const res = await fetch(`/api/backlinks?path=${encodeURIComponent(path)}${suffix}`, {
     cache: 'no-store',
     signal,
   })
@@ -301,10 +340,15 @@ export async function fetchBacklinks(path: string, signal?: AbortSignal): Promis
   return data.backlinks
 }
 
-export async function fetchGraph(etag?: string, signal?: AbortSignal): Promise<FetchGraphResult> {
+export async function fetchGraph(
+  etag?: string,
+  signal?: AbortSignal,
+  includeArchived = false,
+): Promise<FetchGraphResult> {
   const headers: Record<string, string> = {}
   if (etag) headers['If-None-Match'] = `"${etag}"`
-  const res = await fetch('/api/graph', { headers, cache: 'no-store', signal })
+  const url = includeArchived ? '/api/graph?includeArchived=1' : '/api/graph'
+  const res = await fetch(url, { headers, cache: 'no-store', signal })
   if (res.status === 304) return { status: 'not-modified' }
   if (!res.ok) throw new Error(`加载关系图谱失败 (${res.status})`)
   const graph = (await res.json()) as VaultGraphPayload
@@ -318,6 +362,7 @@ export async function searchVault(opts: {
   mode: 'content' | 'path'
   ignoreCase: boolean
   limit?: number
+  includeArchived?: boolean
   signal?: AbortSignal
 }): Promise<SearchHitItem[]> {
   const params = new URLSearchParams({
@@ -326,6 +371,7 @@ export async function searchVault(opts: {
     ignoreCase: opts.ignoreCase ? '1' : '0',
     limit: String(opts.limit ?? 100),
   })
+  if (opts.includeArchived) params.set('includeArchived', '1')
   const res = await fetch(`/api/search?${params.toString()}`, {
     cache: 'no-store',
     signal: opts.signal,

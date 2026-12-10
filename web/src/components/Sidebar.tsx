@@ -1,5 +1,10 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  DEFAULT_ARCHIVE_DIR,
+  isArchivedPath,
+  normalizeArchiveDir,
+} from '../../../src/archive-paths.ts'
+import {
   createLatestRequestGuard,
   isAbortError,
   searchVault,
@@ -34,6 +39,10 @@ export interface SidebarProps {
   onToggleFolder: (folderPath: string) => void
   onExpandAll: () => void
   onCollapseAll: () => void
+  showArchived?: boolean
+  archivedCount?: number
+  archiveDir?: string
+  onToggleShowArchived?: () => void
   onOpenNote: (
     path: string,
     opts?: {
@@ -68,6 +77,7 @@ interface TreeBranchProps {
   depth: number
   expandedFolders: Set<string>
   currentPath: string | null
+  archiveDir: string
   onToggleFolder: (folderPath: string) => void
   onOpenNote: (path: string) => void
 }
@@ -77,19 +87,29 @@ const TreeBranch = memo(function TreeBranch({
   depth,
   expandedFolders,
   currentPath,
+  archiveDir,
   onToggleFolder,
   onOpenNote,
 }: TreeBranchProps) {
   const indent = 8 + depth * 14
+  let normalizedArchiveDir = DEFAULT_ARCHIVE_DIR
+  try {
+    normalizedArchiveDir = normalizeArchiveDir(archiveDir)
+  } catch {
+    normalizedArchiveDir = DEFAULT_ARCHIVE_DIR
+  }
+  const archiveDirLower = normalizedArchiveDir.toLowerCase()
   return (
     <>
       {nodes.map((node) => {
+        const archived = isArchivedPath(node.path, normalizedArchiveDir)
         if (node.type === 'folder') {
           const isOpen = expandedFolders.has(node.path)
+          const isArchiveRoot = node.path.toLowerCase() === archiveDirLower
           return (
             <div
               key={`f:${node.path}`}
-              className={`tree-folder${isOpen ? ' is-open' : ''}`}
+              className={`tree-folder${isOpen ? ' is-open' : ''}${archived ? ' is-archived' : ''}`}
               data-folder-path={node.path}
             >
               <button
@@ -104,6 +124,7 @@ const TreeBranch = memo(function TreeBranch({
                   ▸
                 </span>
                 <span className="tree-label">{node.name}</span>
+                {isArchiveRoot ? <span className="tree-archive-tag">归档</span> : null}
               </button>
               {isOpen ? (
                 <div className="tree-children">
@@ -112,6 +133,7 @@ const TreeBranch = memo(function TreeBranch({
                     depth={depth + 1}
                     expandedFolders={expandedFolders}
                     currentPath={currentPath}
+                    archiveDir={archiveDir}
                     onToggleFolder={onToggleFolder}
                     onOpenNote={onOpenNote}
                   />
@@ -126,7 +148,7 @@ const TreeBranch = memo(function TreeBranch({
           <button
             key={node.path}
             type="button"
-            className={`tree-row tree-file-row${isActive ? ' is-active' : ''}`}
+            className={`tree-row tree-file-row${isActive ? ' is-active' : ''}${archived ? ' is-archived' : ''}`}
             style={{ paddingLeft: indent + 12 }}
             data-open-note={node.path}
             title={node.path}
@@ -163,6 +185,10 @@ export const Sidebar = memo(function Sidebar({
   onToggleFolder,
   onExpandAll,
   onCollapseAll,
+  showArchived = false,
+  archivedCount = 0,
+  archiveDir = DEFAULT_ARCHIVE_DIR,
+  onToggleShowArchived,
   onOpenNote,
 }: SidebarProps) {
   const treeRef = useRef<HTMLElement | null>(null)
@@ -215,6 +241,7 @@ export const Sidebar = memo(function Sidebar({
         mode: searchMode,
         ignoreCase,
         limit: 100,
+        includeArchived: showArchived,
         signal: ac.signal,
       })
         .then((result) => {
@@ -241,7 +268,7 @@ export const Sidebar = memo(function Sidebar({
       clearTimeout(timer)
       ac.abort()
     }
-  }, [query, searchMode, caseSensitive])
+  }, [query, searchMode, caseSensitive, showArchived])
 
   const groupedHits = useMemo(() => {
     const map = new Map<string, SearchHitItem[]>()
@@ -368,6 +395,7 @@ export const Sidebar = memo(function Sidebar({
               depth={0}
               expandedFolders={expandedFolders}
               currentPath={currentPath}
+              archiveDir={archiveDir}
               onToggleFolder={onToggleFolder}
               onOpenNote={handleTreeOpenNote}
             />
@@ -494,6 +522,22 @@ export const Sidebar = memo(function Sidebar({
           onOpenNote={onOpenTagNote}
         />
       </section>
+
+      {archivedCount > 0 || showArchived ? (
+        <div className="sidebar-footer">
+          <button
+            id="btn-toggle-archived"
+            type="button"
+            className={`archive-toggle-btn${showArchived ? ' is-active' : ''}`}
+            aria-pressed={showArchived}
+            title={showArchived ? '隐藏归档笔记' : '在列表、搜索、标签与图谱中显示归档笔记'}
+            onClick={onToggleShowArchived}
+          >
+            <span className="archive-toggle-label">显示归档</span>
+            <span className="archive-toggle-count">{archivedCount}</span>
+          </button>
+        </div>
+      ) : null}
     </aside>
   )
 })

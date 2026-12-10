@@ -334,3 +334,45 @@ test('buildTagIndex 覆盖超过 10000 篇的 vault（不能在 10000 处静默�
     sb.cleanup()
   }
 })
+
+test('buildTagIndex 默认排除归档，支持 includeArchived 且多 archiveDir 缓存隔离', () => {
+  const sb = makeSandbox()
+  try {
+    sb.write('active.md', '#shared #only-active\n')
+    sb.write('Archive/old.md', '#shared #only-archived\n')
+    sb.write('归档/cn.md', '#cn-archived\n')
+
+    const ctx = ctxOf(sb)
+    const activeTags = buildTagIndex(ctx)
+    assert.deepEqual(
+      activeTags.map((t) => [t.tag, t.count]),
+      [
+        ['cn-archived', 1],
+        ['only-active', 1],
+        ['shared', 1],
+      ],
+    )
+
+    const allTags = buildTagIndex(ctx, { includeArchived: true })
+    assert.deepEqual(allTags.find((t) => t.tag === 'shared')?.paths, [
+      'active.md',
+      'Archive/old.md',
+    ])
+    assert.ok(allTags.some((t) => t.tag === 'only-archived'))
+
+    // 同 vault 切到不同 archiveDir 不串派生缓存
+    const cnCtx = { ...ctx, archiveDir: '归档' }
+    const cnActiveTags = buildTagIndex(cnCtx)
+    assert.equal(
+      cnActiveTags.some((t) => t.tag === 'cn-archived'),
+      false,
+    )
+    assert.equal(
+      cnActiveTags.some((t) => t.tag === 'only-archived'),
+      true,
+    )
+  } finally {
+    resetTagIndexCache()
+    sb.cleanup()
+  }
+})

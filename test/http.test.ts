@@ -10,7 +10,7 @@ import { AUDIT_SUBDIR, type AuditRecord } from '../src/audit.ts'
 import { startHttpServer, type HttpOptions } from '../src/http.ts'
 import { makeSandbox, type Sandbox } from './helpers.ts'
 
-type ExtraServerOpts = Pick<HttpOptions, 'authToken' | 'maxBodyBytes' | 'audit'>
+type ExtraServerOpts = Pick<HttpOptions, 'authToken' | 'maxBodyBytes' | 'audit' | 'archiveDir'>
 
 /**
  * 断言失败时也要关掉监听，否则 node:test 会等不到进程退出。
@@ -116,7 +116,7 @@ test('/healthz 返回 JSON，含状态、版本、工具数与运行时长', asy
     const body = (await res.json()) as Record<string, unknown>
     assert.equal(body.status, 'ok')
     assert.equal(typeof body.version, 'string')
-    assert.equal(body.tools, 17)
+    assert.equal(body.tools, 18)
     assert.equal(typeof body.uptimeSeconds, 'number')
     // 免鉴权接口不回传 vault 绝对路径，避免泄漏宿主目录结构
     assert.ok(!('vault' in body))
@@ -230,7 +230,7 @@ test('配置了 AUTH_TOKEN 时，正确 token 可正常握手', async () => {
       )
       try {
         const r = await client.listTools()
-        assert.equal(r.tools.length, 17)
+        assert.equal(r.tools.length, 18)
       } finally {
         await client.close()
       }
@@ -686,5 +686,29 @@ test('HTTP 审计正确分流 406/415/空包 400/非法 JSON-RPC，且 batch 同
       assert.match(invalidNameRec.error ?? '', /参数校验失败/)
     },
     { audit: undefined },
+  )
+})
+
+test('startHttpServer 透传自定义 archiveDir 到 MCP 工具', async () => {
+  await withServer(
+    async ({ url, sb }) => {
+      sb.write('技术/旧.md', 'old\n')
+      const client = new Client({ name: 'http-archive-test', version: '0.0.0' })
+      const transport = new StreamableHTTPClientTransport(new URL(`${url}/mcp`))
+      await client.connect(transport)
+      try {
+        const res = await client.callTool({
+          name: 'notes_archive',
+          arguments: { path: '技术/旧.md', action: 'archive' },
+        })
+        const payload = JSON.parse(
+          (res.content as Array<{ text: string }>).map((c) => c.text).join(''),
+        ) as { to: string }
+        assert.equal(payload.to, '归档/技术/旧.md')
+      } finally {
+        await client.close()
+      }
+    },
+    { archiveDir: '归档' },
   )
 })

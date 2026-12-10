@@ -161,3 +161,32 @@ test('前导斜杠双链 [[/foo/bar]] 与图谱口径一致，能正常命中对
     sb.cleanup()
   }
 })
+
+test('findBacklinks 默认排除归档来源，includeArchived=true 时同名短链仍活跃优先', () => {
+  const sb = makeSandbox()
+  try {
+    sb.write('技术/规划.md', '# 活跃规划\n')
+    sb.write('Archive/技术/规划.md', '# 归档规划\n')
+    sb.write('活跃引用.md', '参考 [[规划]]\n')
+    sb.write('Archive/旧引用.md', '历史参考 [[规划]] 与 [[Archive/技术/规划]]\n')
+
+    const ctx = { root: sb.vault, snapshots: sb.snapshots }
+    // 默认仅活跃来源
+    assert.deepEqual(findBacklinks(ctx, '技术/规划.md'), [
+      { path: '活跃引用.md', kind: 'wikilink' },
+    ])
+    assert.deepEqual(findBacklinks(ctx, 'Archive/技术/规划.md'), [])
+
+    // includeArchived=true：短名 [[规划]] 仍归属活跃笔记，完整路径归属归档笔记
+    assert.deepEqual(findBacklinks(ctx, '技术/规划.md', { includeArchived: true }), [
+      { path: 'Archive/旧引用.md', kind: 'wikilink' },
+      { path: '活跃引用.md', kind: 'wikilink' },
+    ])
+    assert.deepEqual(findBacklinks(ctx, 'Archive/技术/规划.md', { includeArchived: true }), [
+      { path: 'Archive/旧引用.md', kind: 'wikilink' },
+    ])
+  } finally {
+    resetBacklinkCache()
+    sb.cleanup()
+  }
+})

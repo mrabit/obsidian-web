@@ -100,6 +100,38 @@ test('summarizeToolArgs 与 summarizeToolResult 严格白名单脱敏，绝不�
   assert.deepEqual(readRes, { path: 'a.md', size: 100, totalLines: 10 })
   assert.equal(JSON.stringify(readRes).includes(secretBody), false)
 
+  // notes_archive 与查询工具 includeArchived/onlyArchived 白名单摘要
+  assert.deepEqual(
+    summarizeToolArgs('notes_archive', { path: '技术/a.md', action: 'archive', extra: secretVal }),
+    { path: '技术/a.md', action: 'archive' },
+  )
+  assert.deepEqual(
+    summarizeToolResult('notes_archive', {
+      action: 'archive',
+      from: '技术/a.md',
+      to: 'Archive/技术/a.md',
+      backlinks: [{ path: 'b.md', kind: 'wikilink' }],
+      content: secretBody,
+    }),
+    { action: 'archive', from: '技术/a.md', to: 'Archive/技术/a.md', backlinksCount: 1 },
+  )
+  assert.deepEqual(
+    summarizeToolArgs('notes_list', { includeArchived: true, onlyArchived: false }),
+    { includeArchived: true, onlyArchived: false },
+  )
+  assert.deepEqual(summarizeToolArgs('notes_tags', { tag: 'ops', includeArchived: true }), {
+    tag: 'ops',
+    includeArchived: true,
+  })
+  assert.deepEqual(summarizeToolArgs('notes_backlinks', { path: 'a.md', includeArchived: true }), {
+    path: 'a.md',
+    includeArchived: true,
+  })
+  assert.deepEqual(summarizeToolArgs('notes_search', { query: 'hi', includeArchived: true }), {
+    query: 'hi',
+    includeArchived: true,
+  })
+
   const snapPreviewRes = summarizeToolResult('notes_snapshots', {
     snapshot: { id: '20261209T010203-abcdef--a.md', path: 'a.md', bytes: 50, createdAt: 'x' },
     content: secretBody,

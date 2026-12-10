@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
-import { chmodSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   VaultError,
@@ -197,7 +197,7 @@ test('searchNotes rg 路径：验证 --iglob 参数、分块流式解析、limit
       `#!${process.execPath}
 import { writeFileSync } from 'node:fs'
 const args = process.argv.slice(2)
-writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(args))
+writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify({ cwd: process.cwd(), args }))
 const query = args[args.indexOf('-e') + 1]
 if (query === '__NO_MATCH__') process.exit(1)
 if (query === '__BAD_REGEX__') {
@@ -205,13 +205,17 @@ if (query === '__BAD_REGEX__') {
   process.exit(2)
 }
 const root = args[args.length - 1]
+const prefix = root === '.' ? '' : root + '/'
 const lines = [
-  JSON.stringify({ type: 'begin', data: { path: { text: root + '/a.md' } } }),
+  JSON.stringify({ type: 'begin', data: { path: { text: prefix + 'Archive/skipped.md' } } }),
+  JSON.stringify({ type: 'match', data: { line_number: 1, lines: { text: 'hit-archived\\n' } } }),
+  JSON.stringify({ type: 'end', data: {} }),
+  JSON.stringify({ type: 'begin', data: { path: { text: prefix + 'a.md' } } }),
   JSON.stringify({ type: 'context', data: { line_number: 1, lines: { text: 'ctx-before\\n' } } }),
   JSON.stringify({ type: 'match', data: { line_number: 2, lines: { text: 'hit-one\\n' } } }),
   JSON.stringify({ type: 'context', data: { line_number: 3, lines: { text: 'ctx-after\\n' } } }),
   JSON.stringify({ type: 'end', data: {} }),
-  JSON.stringify({ type: 'begin', data: { path: { text: root + '/b.md' } } }),
+  JSON.stringify({ type: 'begin', data: { path: { text: prefix + 'b.md' } } }),
   JSON.stringify({ type: 'match', data: { line_number: 1, lines: { text: 'hit-two\\n' } } }),
   JSON.stringify({ type: 'end', data: {} }),
 ].join('\\n') + '\\n'
@@ -235,14 +239,40 @@ for (let i = 0; i < lines.length; i += 17) {
       { path: 'a.md', line: 2, text: 'hit-one', before: ['ctx-before'], after: ['ctx-after'] },
     ])
 
-    const recordedArgs = JSON.parse(readFileSync(argsLog, 'utf8')) as string[]
+    const recorded = JSON.parse(readFileSync(argsLog, 'utf8')) as {
+      cwd: string
+      args: string[]
+    }
+    assert.equal(
+      realpathSync(recorded.cwd),
+      realpathSync(sb.vault),
+      'rg 必须在 vaultRoot 作为 cwd 运行',
+    )
+    const recordedArgs = recorded.args
     assert.ok(recordedArgs.includes('--iglob'))
     assert.ok(recordedArgs.includes('!**/.obsidian/**'))
     assert.ok(recordedArgs.includes('!**/.git/**'))
     assert.ok(recordedArgs.includes('!**/.trash/**'))
+    assert.ok(recordedArgs.includes('!Archive/**'), '默认搜索应传出 !Archive/** 让 rg 直接剪枝')
+    assert.equal(recordedArgs[recordedArgs.length - 1], '.')
     assert.ok(recordedArgs.includes('-F'))
     assert.ok(recordedArgs.includes('-i'))
     assert.ok(recordedArgs.includes('-C'))
+
+    // 嵌套 dir 下也应传出多层归档排除 glob
+    sb.write('Meta/ok.md', 'hit\n')
+    await searchNotes(
+      { ...ctx, archiveDir: 'Meta/Archive' },
+      { query: 'hit', dir: 'Meta', engine: 'rg', rgBin: fakeRg },
+    )
+    const nestedRecorded = JSON.parse(readFileSync(argsLog, 'utf8')) as { args: string[] }
+    assert.ok(nestedRecorded.args.includes('!Meta/Archive/**'))
+    assert.equal(nestedRecorded.args[nestedRecorded.args.length - 1], 'Meta')
+
+    // includeArchived=true 时不传归档排除 glob
+    await searchNotes(ctx, { query: 'hit', includeArchived: true, engine: 'rg', rgBin: fakeRg })
+    const allRecorded = JSON.parse(readFileSync(argsLog, 'utf8')) as { args: string[] }
+    assert.equal(allRecorded.args.includes('!Archive/**'), false)
 
     // exit code 1 → 空数组
     assert.deepEqual(
@@ -392,4 +422,100 @@ test('searchNotes 在 engine=auto 遇 rg ENOENT 时自动回退纯 JS，且支�
   } finally {
     sb.cleanup()
   }
+})
+
+test('searchNotes 默认排除归档目录，includeArchived 与显式 dir 查归档三端一致', async () => {
+  const sb = makeSandbox()
+  try {
+    sb.write('技术/active.md', 'needle-token active\n')
+    sb.write('Archive/技术/archived.md', 'needle-token archived\n')
+    const ctx = { root: sb.vault, snapshots: sb.snapshots }
+
+    for (const engine of ['js', 'auto'] as const) {
+      const defHits = await searchNotes(ctx, { query: 'needle-token', engine })
+      assert.deepEqual(
+        defHits.map((h) => h.path),
+        ['技术/active.md'],
+        `engine=${engine} 默认应排除归档`,
+      )
+      const allHits = await searchNotes(ctx, {
+        query: 'needle-token',
+        engine,
+        includeArchived: true,
+      })
+      assert.deepEqual(
+        allHits.map((h) => h.path),
+        ['Archive/技术/archived.md', '技术/active.md'],
+        `engine=${engine} includeArchived=true 应包含归档`,
+      )
+      // 显式 dir 查归档目录时，即便显式传 includeArchived: false 也应包含
+      const dirHits = await searchNotes(ctx, {
+        query: 'needle-token',
+        engine,
+        dir: 'Archive',
+        includeArchived: false,
+      })
+      assert.deepEqual(
+        dirHits.map((h) => h.path),
+        ['Archive/技术/archived.md'],
+        `engine=${engine} dir=Archive 应自动包含归档`,
+      )
+    }
+
+    // pathOnly 模式口径一致
+    assert.deepEqual(
+      (await searchNotes(ctx, { query: 'archived', pathOnly: true })).map((h) => h.path),
+      [],
+    )
+    assert.deepEqual(
+      (await searchNotes(ctx, { query: 'archived', pathOnly: true, includeArchived: true })).map(
+        (h) => h.path,
+      ),
+      ['Archive/技术/archived.md'],
+    )
+    assert.deepEqual(
+      (
+        await searchNotes(ctx, {
+          query: 'archived',
+          pathOnly: true,
+          dir: 'Archive',
+          includeArchived: false,
+        })
+      ).map((h) => h.path),
+      ['Archive/技术/archived.md'],
+    )
+
+    // ARCHIVE_DIR 含 glob 元字符时仍能准确排除（collector 二次校验兜底）
+    sb.write('Archive[1]/secret.md', 'bracket-needle\n')
+    sb.write('active-bracket.md', 'bracket-needle\n')
+    const bracketCtx = { ...ctx, archiveDir: 'Archive[1]' }
+    const bracketHits = await searchNotes(bracketCtx, { query: 'bracket-needle', engine: 'auto' })
+    assert.deepEqual(
+      bracketHits.map((h) => h.path),
+      ['active-bracket.md'],
+    )
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('createRgCollector 按 excludeArchiveDir 大小写不敏感剔除归档文件', () => {
+  const collector = createRgCollector({
+    vaultRoot: '/vault',
+    contextLines: 0,
+    limit: 10,
+    excludeArchiveDir: 'Archive[1]',
+  })
+  const push = (ev: unknown) => collector.pushLine(JSON.stringify(ev))
+  push({ type: 'begin', data: { path: { text: '/vault/archive[1]/old.md' } } })
+  push({ type: 'match', data: { line_number: 1, lines: { text: 'hit\n' } } })
+  push({ type: 'end' })
+  push({ type: 'begin', data: { path: { text: '/vault/keep.md' } } })
+  push({ type: 'match', data: { line_number: 1, lines: { text: 'hit\n' } } })
+  push({ type: 'end' })
+  collector.flush()
+  assert.deepEqual(
+    collector.hits.map((h) => h.path),
+    ['keep.md'],
+  )
 })

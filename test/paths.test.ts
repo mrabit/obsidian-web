@@ -3,9 +3,18 @@ import { test } from 'node:test'
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
+  DEFAULT_ARCHIVE_DIR,
+  effectiveIncludeArchived,
+  fromArchivePath,
+  isArchivedPath,
+  normalizeArchiveDir,
+  toArchivePath,
+} from '../src/archive-paths.ts'
+import {
   VaultPathError,
   isExcluded,
   normalizeNotePath,
+  resolveArchiveDir,
   resolveDir,
   resolveNote,
 } from '../src/paths.ts'
@@ -119,6 +128,82 @@ test('resolveDir 支持 . / ./ 并拦截保留目录与越界', () => {
     assert.equal(resolveDir(sb.vault, '技术/'), join(sb.vault, '技术'))
     for (const bad of ['.obsidian', '.OBSIDIAN', '.git', '../outside', '/etc']) {
       assert.throws(() => resolveDir(sb.vault, bad), VaultPathError, bad)
+    }
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('archive-paths 归一化、归档判定与往返路径转换', () => {
+  assert.equal(DEFAULT_ARCHIVE_DIR, 'Archive')
+  assert.equal(normalizeArchiveDir(' Archive/ '), 'Archive')
+  assert.equal(normalizeArchiveDir('./归档\\旧稿/'), '归档/旧稿')
+
+  for (const bad of [
+    '',
+    '   ',
+    '.',
+    './',
+    '../out',
+    'a/../b',
+    '/abs',
+    '\\abs',
+    '.obsidian',
+    '.OBSIDIAN/sub',
+    '.git/archive',
+    '.trash',
+    'Archive\0bad',
+  ]) {
+    assert.throws(() => normalizeArchiveDir(bad), Error, JSON.stringify(bad))
+  }
+
+  assert.equal(isArchivedPath('Archive/a.md'), true)
+  assert.equal(isArchivedPath('archive/sub/a.md'), true)
+  assert.equal(isArchivedPath('Archive'), true)
+  assert.equal(isArchivedPath('Archived/a.md'), false)
+  assert.equal(isArchivedPath('技术/a.md'), false)
+  assert.equal(isArchivedPath('Meta/Archive/a.md', 'Meta/Archive'), true)
+  assert.equal(isArchivedPath('Meta/Other/a.md', 'Meta/Archive'), false)
+
+  assert.equal(toArchivePath('技术/运维/a.md'), 'Archive/技术/运维/a.md')
+  assert.equal(fromArchivePath('Archive/技术/运维/a.md'), '技术/运维/a.md')
+  assert.equal(toArchivePath('技术/a.md', '归档'), '归档/技术/a.md')
+  assert.equal(fromArchivePath('归档/技术/a.md', '归档'), '技术/a.md')
+  assert.equal(fromArchivePath('archive/技术/a.md', 'Archive'), '技术/a.md')
+  // Unicode 大小写折叠会改变 UTF-16 长度（如 İ.toLowerCase() === 'i\u0307'），按段剥离不能错位
+  assert.equal(fromArchivePath('i\u0307archive/sub/a.md', '\u0130Archive'), 'sub/a.md')
+
+  assert.throws(() => toArchivePath('Archive/a.md'), Error)
+  assert.throws(() => fromArchivePath('技术/a.md'), Error)
+  assert.throws(() => fromArchivePath('Archive'), Error)
+
+  // effectiveIncludeArchived：显式 dir 落入归档目录时即便 includeArchived=false 也包含
+  assert.equal(effectiveIncludeArchived({}), false)
+  assert.equal(effectiveIncludeArchived({ includeArchived: true }), true)
+  assert.equal(effectiveIncludeArchived({ dir: '技术' }), false)
+  assert.equal(effectiveIncludeArchived({ dir: 'Archive' }), true)
+  assert.equal(effectiveIncludeArchived({ dir: 'Archive/技术', includeArchived: false }), true)
+  assert.equal(effectiveIncludeArchived({ dir: '归档/旧稿', includeArchived: false }, '归档'), true)
+})
+
+test('resolveArchiveDir 拦截符号链接逃逸与指向保留目录', () => {
+  const sb = makeSandbox()
+  try {
+    assert.equal(resolveArchiveDir(sb.vault, 'Archive'), 'Archive')
+    assert.equal(resolveArchiveDir(sb.vault, './归档/旧稿/'), '归档/旧稿')
+
+    const outsideDir = join(dirname(sb.vault), 'outside-archive')
+    mkdirSync(outsideDir, { recursive: true })
+    symlinkSync(outsideDir, join(sb.vault, 'escape-archive'))
+    assert.throws(() => resolveArchiveDir(sb.vault, 'escape-archive'), VaultPathError)
+    assert.throws(() => resolveArchiveDir(sb.vault, 'escape-archive/sub'), VaultPathError)
+
+    mkdirSync(join(sb.vault, '.obsidian'), { recursive: true })
+    symlinkSync(join(sb.vault, '.obsidian'), join(sb.vault, 'sneaky-archive'))
+    assert.throws(() => resolveArchiveDir(sb.vault, 'sneaky-archive'), VaultPathError)
+
+    for (const bad of ['', '.', '../outside', '/etc', '.obsidian', '.trash']) {
+      assert.throws(() => resolveArchiveDir(sb.vault, bad), VaultPathError, JSON.stringify(bad))
     }
   } finally {
     sb.cleanup()

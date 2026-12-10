@@ -858,8 +858,102 @@ mark {
   font-size: 12px;
   color: var(--text-muted);
   display: flex;
-  gap: 14px;
+  align-items: center;
+  gap: 10px;
   flex-wrap: wrap;
+}
+
+.note-archived-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--status-warn);
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+}
+
+html[data-theme='light'] .note-archived-badge {
+  color: #b45309;
+}
+
+.sidebar-footer {
+  flex: none;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+}
+
+.archive-toggle-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.archive-toggle-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.archive-toggle-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.archive-toggle-count {
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+}
+
+.archive-toggle-btn.is-active .archive-toggle-count {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.tree-folder.is-archived > .tree-folder-row,
+.tree-file-row.is-archived {
+  color: var(--text-muted);
+}
+
+.tree-folder.is-archived > .tree-folder-row:hover,
+.tree-file-row.is-archived:hover,
+.tree-file-row.is-archived.is-active {
+  color: var(--text-primary);
+}
+
+.tree-archive-tag {
+  margin-left: auto;
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
 }
 
 .frontmatter-panel {
@@ -1625,7 +1719,8 @@ details.callout > summary.callout-title {
   .search-hit,
   .quick-item,
   .tag-list-item,
-  .tag-note-item {
+  .tag-note-item,
+  .archive-toggle-btn {
     min-height: 36px;
     touch-action: manipulation;
   }

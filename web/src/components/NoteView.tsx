@@ -634,7 +634,14 @@ export function NoteView({
                     {fileName}
                   </h1>
                   <div id="note-meta" className="note-meta">
-                    {note.totalLines} 行 · {formatBytes(note.size)}
+                    {note.archived ? (
+                      <span className="note-archived-badge" title="该笔记位于归档目录中">
+                        已归档
+                      </span>
+                    ) : null}
+                    <span>
+                      {note.totalLines} 行 · {formatBytes(note.size)}
+                    </span>
                   </div>
                 </header>
                 <FrontmatterPanel

@@ -119,3 +119,54 @@ test('parseConfig 校验 PORT、AUTH_TOKEN 与目录重叠守卫', () => {
     sb.cleanup()
   }
 })
+
+test('parseConfig 解析与校验 ARCHIVE_DIR', () => {
+  const sb = makeSandbox()
+  try {
+    // 默认 Archive，空串回退 Archive
+    assert.equal(
+      parseConfig({ VAULT_PATH: sb.vault, SNAPSHOT_DIR: sb.snapshots }).archiveDir,
+      'Archive',
+    )
+    assert.equal(
+      parseConfig({ VAULT_PATH: sb.vault, SNAPSHOT_DIR: sb.snapshots, ARCHIVE_DIR: '' }).archiveDir,
+      'Archive',
+    )
+    // 支持中文与嵌套相对路径
+    assert.equal(
+      parseConfig({ VAULT_PATH: sb.vault, SNAPSHOT_DIR: sb.snapshots, ARCHIVE_DIR: '归档' })
+        .archiveDir,
+      '归档',
+    )
+    assert.equal(
+      parseConfig({
+        VAULT_PATH: sb.vault,
+        SNAPSHOT_DIR: sb.snapshots,
+        ARCHIVE_DIR: './Meta/Archive/',
+      }).archiveDir,
+      'Meta/Archive',
+    )
+    // 非法值与软链逃逸拒绝
+    for (const bad of ['   ', '.', '../out', '/abs', '.obsidian', '.git', '.trash']) {
+      assert.throws(
+        () => parseConfig({ VAULT_PATH: sb.vault, SNAPSHOT_DIR: sb.snapshots, ARCHIVE_DIR: bad }),
+        ConfigError,
+        `ARCHIVE_DIR=${JSON.stringify(bad)}`,
+      )
+    }
+    const outsideDir = join(dirname(sb.vault), 'outside-arch')
+    mkdirSync(outsideDir, { recursive: true })
+    symlinkSync(outsideDir, join(sb.vault, 'linked-arch'))
+    assert.throws(
+      () =>
+        parseConfig({
+          VAULT_PATH: sb.vault,
+          SNAPSHOT_DIR: sb.snapshots,
+          ARCHIVE_DIR: 'linked-arch',
+        }),
+      ConfigError,
+    )
+  } finally {
+    sb.cleanup()
+  }
+})

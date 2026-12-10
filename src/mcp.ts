@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+import { archiveNote, unarchiveNote } from './archive.ts'
 import type { AuditClientInfo, AuditLogger } from './audit.ts'
 import { findBacklinks } from './backlinks.ts'
 import {
@@ -88,17 +89,20 @@ function tool<S extends Record<string, z.ZodType>>(def: {
   return { ...def, run: def.run as (ctx: VaultCtx, args: Record<string, unknown>) => unknown }
 }
 
-/** 模块级静态工具清单：注册循环、/healthz 的工具数均复用于此，避免每次 /mcp 请求重建 17 组 Zod Schema */
+/** 模块级静态工具清单：注册循环、/healthz 的工具数均复用于此，避免每次 /mcp 请求重建 18 组 Zod Schema */
 const TOOLS: readonly ToolEntry[] = [
   tool({
     name: 'notes_list',
     kind: 'read',
     title: '列出笔记',
-    description: '列出 vault 内的 markdown 文件。glob 相对 vault 根，如 技术/**/*.md。',
+    description:
+      '列出 vault 内的 markdown 文件（默认排除归档目录；若 dir 指向归档目录内部则自动包含）。glob 相对 vault 根，如 技术/**/*.md。',
     inputSchema: {
       dir: z.string().optional().describe('限定目录，相对 vault 根'),
       glob: z.string().optional().describe('glob 过滤，如 技术/**/*.md'),
       limit: z.number().int().positive().max(20_000).optional(),
+      includeArchived: z.boolean().optional().describe('是否包含归档目录内笔记（默认 false）'),
+      onlyArchived: z.boolean().optional().describe('仅列出归档目录内笔记（默认 false）'),
     },
     run: (ctx, args) => ({ notes: listNotes(ctx, args) }),
   }),
@@ -135,7 +139,7 @@ const TOOLS: readonly ToolEntry[] = [
     kind: 'read',
     title: '搜索笔记',
     description:
-      '按内容或文件名搜索，返回文件路径、行号和该行文本；支持正则、忽略大小写与上下文行。',
+      '按内容或文件名搜索，返回文件路径、行号和该行文本；支持正则、忽略大小写与上下文行（默认排除归档目录）。',
     inputSchema: {
       query: z.string().min(1),
       regex: z.boolean().optional().describe('把 query 当正则'),
@@ -150,6 +154,7 @@ const TOOLS: readonly ToolEntry[] = [
         .describe(`每处命中前后附带的上下文行数（0-${MAX_CONTEXT_LINES}，默认 0）`),
       dir: z.string().optional(),
       limit: z.number().int().positive().max(500).optional(),
+      includeArchived: z.boolean().optional().describe('是否包含归档目录内笔记（默认 false）'),
     },
     run: async (ctx, args) => ({ hits: await searchNotes(ctx, args) }),
   }),
@@ -158,19 +163,21 @@ const TOOLS: readonly ToolEntry[] = [
     kind: 'read',
     title: '标签索引',
     description:
-      '列出全库标签（frontmatter tags/tag 与正文 #tag 合并，含篇数与笔记路径）。' +
+      '列出全库标签（frontmatter tags/tag 与正文 #tag 合并，含篇数与笔记路径；默认排除归档目录）。' +
       '传 tag 时改为列出含该标签的笔记，父标签按 Obsidian 语义命中所有 parent/child 子标签。' +
       '按标签找笔记用这个，别用 notes_search 文本匹配（会漏 frontmatter 标签、误命中代码块里的 #tag）。',
     inputSchema: {
       tag: z.string().min(1).optional().describe('标签名（可带或不带 #）；返回该标签下的笔记路径'),
+      includeArchived: z.boolean().optional().describe('是否包含归档目录内笔记（默认 false）'),
     },
     run: (ctx, args) => {
+      const opts = { includeArchived: args.includeArchived }
       if (args.tag !== undefined) {
         const tag = normalizeTagQuery(args.tag)
         if (!tag) throw new VaultError('不是合法的标签名')
-        return { tag, paths: expandTagPaths(buildTagIndex(ctx), tag) }
+        return { tag, paths: expandTagPaths(buildTagIndex(ctx, opts), tag) }
       }
-      const tags = buildTagIndex(ctx)
+      const tags = buildTagIndex(ctx, opts)
       return { tags, total: tags.length }
     },
   }),
@@ -179,12 +186,21 @@ const TOOLS: readonly ToolEntry[] = [
     kind: 'read',
     title: '反向链接',
     description:
-      '列出指向这篇笔记的引用来源（含自引用：[[双链]]、![[嵌入]] 与站内 markdown 相对链接）。' +
-      '移动或删除前先看这个，评估引用影响面。',
-    inputSchema: { path: PathArg },
+      '列出指向这篇笔记的引用来源（含自引用：[[双链]]、![[嵌入]] 与站内 markdown 相对链接；默认排除归档目录来源）。' +
+      '移动、归档或删除前先看这个，评估引用影响面。',
+    inputSchema: {
+      path: PathArg,
+      includeArchived: z
+        .boolean()
+        .optional()
+        .describe('是否包含归档目录内的引用来源（默认 false）'),
+    },
     run: (ctx, args) => {
       const { rel } = resolveNotePath(ctx.root, args.path)
-      return { path: rel, backlinks: findBacklinks(ctx, rel) }
+      return {
+        path: rel,
+        backlinks: findBacklinks(ctx, rel, { includeArchived: args.includeArchived }),
+      }
     },
   }),
   tool({
@@ -325,6 +341,23 @@ const TOOLS: readonly ToolEntry[] = [
       '移动或重命名笔记。目标已存在时拒绝——覆盖已有笔记请先 notes_read 确认内容，再 notes_delete + notes_write。',
     inputSchema: { from: PathArg, to: PathArg },
     run: (ctx, args) => moveNote(ctx, args.from, args.to),
+  }),
+  tool({
+    name: 'notes_archive',
+    kind: 'destructive',
+    title: '归档/取消归档',
+    description:
+      '归档或取消归档笔记：archive 将笔记纯移动到 <ARCHIVE_DIR>/<原路径>；' +
+      'unarchive 需传入归档目录内的完整路径并还原回原相对路径。' +
+      '不修改笔记正文与 frontmatter，目标已存在时拒绝覆盖，返回受影响的反链列表提醒。',
+    inputSchema: {
+      path: PathArg,
+      action: z
+        .enum(['archive', 'unarchive'])
+        .describe('archive 移入归档目录；unarchive 从归档目录还原回原路径'),
+    },
+    run: (ctx, args) =>
+      args.action === 'archive' ? archiveNote(ctx, args.path) : unarchiveNote(ctx, args.path),
   }),
   tool({
     name: 'notes_delete',

@@ -926,3 +926,207 @@ test('App 图谱可见期间后台刷新瞬时失败后保持脏标记，隐藏�
     }
   })
 })
+
+test('App 侧栏归档开关按 archivedCount 显隐，切换后持久化并联动列表/标签/反链/图谱与同名双链活跃优先', async () => {
+  await withJsdom(async (dom, createRoot) => {
+    dom.window.HTMLCanvasElement.prototype.getContext = (() =>
+      null) as unknown as typeof dom.window.HTMLCanvasElement.prototype.getContext
+    const prevLocation = globalThis.location
+    const prevHistory = globalThis.history
+    const prevLocalStorage = globalThis.localStorage
+    const prevSessionStorage = globalThis.sessionStorage
+    const prevFetch = globalThis.fetch
+    const prevEventSource = globalThis.EventSource
+
+    const fetchedUrls: Array<{ url: string; inm: string | null }> = []
+    let archivedCount = 0
+
+    class FakeES {
+      onerror: (() => void) | null = null
+      addEventListener() {}
+      close() {}
+    }
+
+    Object.assign(globalThis, {
+      location: dom.window.location,
+      history: dom.window.history,
+      localStorage: dom.window.localStorage,
+      sessionStorage: dom.window.sessionStorage,
+      EventSource: FakeES,
+      fetch: (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input)
+        const headers = new Headers(init?.headers)
+        fetchedUrls.push({ url, inm: headers.get('if-none-match') })
+
+        if (url.startsWith('/api/notes')) {
+          const includeArchived = url.includes('includeArchived=1')
+          const notes = includeArchived
+            ? [
+                { path: 'Archive/技术/规划.md', bytes: 20, mtime: '2026-12-10T00:00:00Z' },
+                { path: '技术/规划.md', bytes: 20, mtime: '2026-12-10T00:00:00Z' },
+              ]
+            : [{ path: '技术/规划.md', bytes: 20, mtime: '2026-12-10T00:00:00Z' }]
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ notes, total: notes.length, archivedCount, archiveDir: 'Archive' }),
+              {
+                status: 200,
+              },
+            ),
+          )
+        }
+        if (url.startsWith('/api/tags')) {
+          const includeArchived = url.includes('includeArchived=1')
+          const tags = includeArchived
+            ? [
+                { tag: 'active', count: 1, paths: ['技术/规划.md'] },
+                { tag: 'old', count: 1, paths: ['Archive/技术/规划.md'] },
+              ]
+            : [{ tag: 'active', count: 1, paths: ['技术/规划.md'] }]
+          return Promise.resolve(
+            new Response(JSON.stringify({ tags, total: tags.length }), { status: 200 }),
+          )
+        }
+        if (url.startsWith('/api/note')) {
+          const isArchived = decodeURIComponent(url).includes('Archive/')
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                path: isArchived ? 'Archive/技术/规划.md' : '技术/规划.md',
+                etag: isArchived ? 'e-arch' : 'e-act',
+                size: 30,
+                totalLines: 2,
+                archived: isArchived,
+                content: '参考 [[规划]]\n',
+                frontmatter: {},
+                outline: [],
+              }),
+              { status: 200 },
+            ),
+          )
+        }
+        if (url.startsWith('/api/backlinks')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ path: '技术/规划.md', backlinks: [] }), { status: 200 }),
+          )
+        }
+        if (url.startsWith('/api/graph')) {
+          const includeArchived = url.includes('includeArchived=1')
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                nodes: includeArchived
+                  ? [
+                      { id: '技术/规划.md', label: '规划', kind: 'note', group: '技术', degree: 0 },
+                      {
+                        id: 'Archive/技术/规划.md',
+                        label: '规划',
+                        kind: 'note',
+                        group: '',
+                        degree: 0,
+                        archived: true,
+                      },
+                    ]
+                  : [{ id: '技术/规划.md', label: '规划', kind: 'note', group: '技术', degree: 0 }],
+                edges: [],
+              }),
+              { status: 200, headers: { etag: includeArchived ? '"g-all"' : '"g-act"' } },
+            ),
+          )
+        }
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }))
+      },
+    })
+
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    try {
+      // 1. archivedCount === 0 时不渲染归档开关
+      await act(async () => {
+        root.render(React.createElement(App))
+      })
+      assert.equal(container.querySelector('#btn-toggle-archived'), null)
+      await act(async () => root.unmount())
+
+      // 2. archivedCount === 1 时渲染开关，直链打开归档笔记展示「已归档」徽章
+      archivedCount = 1
+      fetchedUrls.length = 0
+      dom.window.history.replaceState(
+        null,
+        '',
+        '/?note=Archive%2F%E6%8A%80%E6%9C%AF%2F%E8%A7%84%E5%88%92.md',
+      )
+      const root2 = createRoot(container)
+      try {
+        await act(async () => {
+          root2.render(React.createElement(App))
+        })
+        const badge = container.querySelector('.note-archived-badge')
+        assert.ok(badge, '直链打开归档笔记必须展示「已归档」徽章')
+        assert.match(badge.textContent ?? '', /已归档/)
+
+        const toggleBtn = container.querySelector<HTMLButtonElement>('#btn-toggle-archived')
+        assert.ok(toggleBtn, 'archivedCount > 0 时侧栏必须渲染归档开关')
+        assert.equal(toggleBtn.getAttribute('aria-pressed'), 'false')
+        assert.match(toggleBtn.textContent ?? '', /1/)
+
+        // 先打开全局图谱建立 active ETag，再切回笔记并点击「显示归档」
+        await act(async () => {
+          container.querySelector<HTMLButtonElement>('#btn-graph')!.click()
+        })
+        fetchedUrls.length = 0
+        await act(async () => {
+          toggleBtn.click()
+        })
+
+        assert.equal(toggleBtn.getAttribute('aria-pressed'), 'true')
+        assert.equal(dom.window.localStorage.getItem('obsidian-preview-show-archived'), '1')
+        assert.ok(fetchedUrls.some((r) => r.url === '/api/notes?includeArchived=1'))
+        assert.ok(fetchedUrls.some((r) => r.url === '/api/tags?includeArchived=1'))
+        const graphReq = fetchedUrls.find((r) => r.url === '/api/graph?includeArchived=1')
+        assert.ok(graphReq, '切换显示归档后必须重新拉取 /api/graph?includeArchived=1')
+        assert.equal(
+          graphReq.inm,
+          null,
+          '切换显示归档时必须清空旧图谱 ETag，不得误发旧 If-None-Match',
+        )
+
+        // 展开 Archive 节点检查 .is-archived 样式与同名短链活跃优先
+        const archiveFolder = container.querySelector('[data-folder-path="Archive"]')
+        assert.ok(archiveFolder?.classList.contains('is-archived'), '归档目录应带 is-archived 类')
+
+        // 切回活跃笔记检查正文中 [[规划]] 解析仍指向活跃笔记
+        const activeBtn = container.querySelector<HTMLButtonElement>(
+          '[data-open-note="技术/规划.md"]',
+        )
+        // 先展开「技术」目录
+        const techFolderBtn = container.querySelector<HTMLButtonElement>(
+          '[data-toggle-folder="技术"]',
+        )
+        if (!activeBtn && techFolderBtn) {
+          await act(async () => techFolderBtn.click())
+        }
+        await act(async () => {
+          container.querySelector<HTMLButtonElement>('[data-open-note="技术/规划.md"]')!.click()
+        })
+        const wikiLink = container.querySelector<HTMLAnchorElement>('a.wikilink')
+        assert.equal(
+          wikiLink?.dataset.notePath,
+          '技术/规划.md',
+          '开启显示归档后短名双链仍必须优先指向活跃笔记',
+        )
+      } finally {
+        await act(async () => root2.unmount())
+      }
+    } finally {
+      Object.assign(globalThis, {
+        location: prevLocation,
+        history: prevHistory,
+        localStorage: prevLocalStorage,
+        sessionStorage: prevSessionStorage,
+        fetch: prevFetch,
+        EventSource: prevEventSource,
+      })
+    }
+  })
+})

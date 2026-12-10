@@ -13,6 +13,12 @@ import {
 } from 'node:fs'
 import { dirname, join, matchesGlob, relative, sep } from 'node:path'
 import { Document, Scalar, YAMLMap, isMap, parse, parseDocument } from 'yaml'
+import {
+  DEFAULT_ARCHIVE_DIR,
+  effectiveIncludeArchived,
+  isArchivedPath,
+  normalizeArchiveDir,
+} from './archive-paths.ts'
 import { writeAtomic } from './atomic.ts'
 import { etagOf } from './hash.ts'
 import { isExcluded, resolveDir, resolveNotePath } from './paths.ts'
@@ -49,7 +55,18 @@ export interface VaultChangeNotice {
 export interface VaultCtx {
   root: string
   snapshots: string
+  archiveDir?: string
   onChange?: (event: VaultChangeNotice) => void
+}
+
+/** 统一读取并归一化上下文中的归档目录（缺省回退 Archive） */
+export function archiveDirOf(ctx: VaultCtx): string {
+  if (ctx.archiveDir === undefined) return DEFAULT_ARCHIVE_DIR
+  try {
+    return normalizeArchiveDir(ctx.archiveDir)
+  } catch (err) {
+    throw new VaultError(err instanceof Error ? err.message : String(err))
+  }
 }
 
 export interface Heading {
@@ -79,6 +96,7 @@ export interface ReadResult {
   etag: string
   size: number
   totalLines: number
+  archived: boolean
   lineRange?: { start: number; end: number }
   content?: string
   frontmatter?: Record<string, unknown>
@@ -329,6 +347,7 @@ export function readNote(
     etag: etagOf(content),
     size: Buffer.byteLength(content, 'utf8'),
     totalLines,
+    archived: isArchivedPath(rel, archiveDirOf(ctx)),
     outline: outlineOf(content),
   }
   if (opts.outlineOnly) return base
@@ -362,10 +381,21 @@ export function readNote(
   return { ...base, content, frontmatter }
 }
 
-export function listNotes(
-  ctx: VaultCtx,
-  opts: { dir?: string; glob?: string; limit?: number } = {},
-): NoteListEntry[] {
+export interface ListNotesOptions {
+  dir?: string
+  glob?: string
+  limit?: number
+  includeArchived?: boolean
+  onlyArchived?: boolean
+}
+
+function isArchiveAncestorDir(relDir: string, archiveDir: string): boolean {
+  const dirLower = archiveDir.toLowerCase()
+  const relLower = relDir.toLowerCase()
+  return dirLower.startsWith(`${relLower}/`)
+}
+
+export function listNotes(ctx: VaultCtx, opts: ListNotesOptions = {}): NoteListEntry[] {
   return listNotesStat(ctx, opts).map(({ path, bytes, mtime }) => ({ path, bytes, mtime }))
 }
 
@@ -373,15 +403,40 @@ export function listNotes(
  * 带 stat 元数据的笔记列表。ino/ctimeMs 只用于内部廉价变更检测（标签索引缓存），
  * 不要直接透出到 HTTP/MCP 响应——那会把宿主机文件系统信息暴露给调用方。
  */
-export function listNotesStat(
-  ctx: VaultCtx,
-  opts: { dir?: string; glob?: string; limit?: number } = {},
-): NoteListStatEntry[] {
+export function listNotesStat(ctx: VaultCtx, opts: ListNotesOptions = {}): NoteListStatEntry[] {
+  if (opts.onlyArchived && opts.includeArchived === false) {
+    throw new VaultError('onlyArchived=true 与 includeArchived=false 不能同时使用')
+  }
+  const archiveDir = archiveDirOf(ctx)
   const limit = opts.limit ?? 2000
   const start = opts.dir ? resolveDir(ctx.root, opts.dir) : ctx.root
   if (!existsSync(start) || !statSync(start).isDirectory()) {
     throw new VaultError(`目录不存在或不是目录: ${opts.dir ?? '.'}`)
   }
+  const startRel = relative(ctx.root, start).split(sep).join('/')
+  const includeArchived = effectiveIncludeArchived(
+    { includeArchived: opts.includeArchived || opts.onlyArchived, dir: startRel || undefined },
+    archiveDir,
+  )
+  const onlyArchived = Boolean(opts.onlyArchived)
+  const shouldEnterDir = (rel: string): boolean => {
+    if (!includeArchived && isArchivedPath(rel, archiveDir)) return false
+    if (
+      onlyArchived &&
+      !isArchivedPath(rel, archiveDir) &&
+      !isArchiveAncestorDir(rel, archiveDir)
+    ) {
+      return false
+    }
+    return true
+  }
+  const shouldIncludeFile = (rel: string): boolean => {
+    const archived = isArchivedPath(rel, archiveDir)
+    if (!includeArchived && archived) return false
+    if (onlyArchived && !archived) return false
+    return true
+  }
+
   const out: NoteListStatEntry[] = []
   const walk = (absDir: string): void => {
     let entries: Dirent[]
@@ -403,7 +458,7 @@ export function listNotesStat(
       const rel = relative(ctx.root, abs).split(sep).join('/')
       if (isExcluded(rel)) continue
       if (entry.isDirectory()) {
-        walk(abs)
+        if (shouldEnterDir(rel)) walk(abs)
         continue
       }
       const isKnownFile = entry.isFile()
@@ -415,6 +470,7 @@ export function listNotesStat(
         !entry.isSocket()
       if (isKnownFile) {
         if (!name.toLowerCase().endsWith('.md')) continue
+        if (!shouldIncludeFile(rel)) continue
         if (opts.glob && !matchesGlob(rel, opts.glob)) continue
         const st = lstatOrNull(abs)
         if (!st || st.isSymbolicLink() || !st.isFile()) continue
@@ -431,8 +487,9 @@ export function listNotesStat(
         const st = lstatOrNull(abs)
         if (!st || st.isSymbolicLink()) continue
         if (st.isDirectory()) {
-          walk(abs)
+          if (shouldEnterDir(rel)) walk(abs)
         } else if (st.isFile() && name.toLowerCase().endsWith('.md')) {
+          if (!shouldIncludeFile(rel)) continue
           if (opts.glob && !matchesGlob(rel, opts.glob)) continue
           out.push({
             path: rel,

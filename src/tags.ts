@@ -1,3 +1,4 @@
+import { isArchivedPath } from './archive-paths.ts'
 import {
   getDerivedView,
   parseNoteMetadata,
@@ -5,7 +6,7 @@ import {
   syncVaultNoteIndex,
 } from './note-index.ts'
 import { normalizeTagQuery } from './tag-syntax.ts'
-import type { VaultCtx } from './vault.ts'
+import { archiveDirOf, type VaultCtx } from './vault.ts'
 
 export interface TagEntry {
   tag: string
@@ -22,12 +23,17 @@ export function collectNoteTags(markdown: string): string[] {
 }
 
 /** 扫描整个 vault 得到 tag → 笔记 的倒排索引（共享按文件增量缓存 + revision 级派生缓存） */
-export function buildTagIndex(ctx: VaultCtx): TagEntry[] {
+export function buildTagIndex(ctx: VaultCtx, opts: { includeArchived?: boolean } = {}): TagEntry[] {
+  const archiveDir = archiveDirOf(ctx)
+  const includeArchived = opts.includeArchived ?? false
+  const cacheKey = `tags:${archiveDir.toLowerCase()}:${includeArchived ? 'all' : 'active'}`
   const state = syncVaultNoteIndex(ctx)
-  const cached = getDerivedView<TagEntry[]>(state, 'tags', (s) => {
+  const cached = getDerivedView<TagEntry[]>(state, cacheKey, (s) => {
     const pathsByTag = new Map<string, { tag: string; paths: string[] }>()
     // 按字典序遍历笔记，保证同一标签首次出现的展示大小写与历史行为一致
-    const sortedPaths = [...s.notes.keys()].sort((a, b) => a.localeCompare(b))
+    const sortedPaths = [...s.notes.keys()]
+      .filter((p) => includeArchived || !isArchivedPath(p, archiveDir))
+      .sort((a, b) => a.localeCompare(b))
     for (const notePath of sortedPaths) {
       const entry = s.notes.get(notePath)
       if (!entry) continue

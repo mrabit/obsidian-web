@@ -160,8 +160,15 @@ export function createHtmlSanitizer(purify: PurifyLike): (html: string) => strin
 let defaultSanitizerFn: ((html: string) => string) | null = null
 
 function defaultSanitize(html: string): string {
+  const raw = DOMPurify as unknown as PurifyLike | ((w: Window) => PurifyLike)
+  if (typeof (raw as PurifyLike).addHook !== 'function') {
+    // Node/jsdom 测试环境：导入时无全局 window，DOMPurify 为工厂函数，按当前 window 动态实例化
+    if (typeof window !== 'undefined' && typeof raw === 'function') {
+      return createHtmlSanitizer(raw(window))(html)
+    }
+  }
   if (!defaultSanitizerFn) {
-    defaultSanitizerFn = createHtmlSanitizer(DOMPurify as unknown as PurifyLike)
+    defaultSanitizerFn = createHtmlSanitizer(raw as PurifyLike)
   }
   return defaultSanitizerFn(html)
 }

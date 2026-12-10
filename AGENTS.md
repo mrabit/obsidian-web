@@ -26,7 +26,8 @@ docker compose up -d --build  # 默认绑定 ${HOST_BIND:-127.0.0.1}:${HOST_PORT
 ## 架构
 
 ```
-src/paths.ts    路径安全：拒绝绝对路径 / ../ 逃逸 / .obsidian .git .trash
+src/archive-paths.ts 归档路径规则（前后端共用，零 Node 依赖）：`ARCHIVE_DIR` 词法归一化、大小写不敏感归档判定、往返路径映射与统一 `effectiveIncludeArchived`
+src/paths.ts    路径安全：拒绝绝对路径 / ../ 逃逸 / .obsidian .git .trash，以及 `resolveArchiveDir` 软链与保留目录校验
 src/hash.ts     etag（内容 sha256 前 16 位；二进制附件用 etagOfBytes）
 src/version.ts  单一版本号来源（读 package.json）与运行时长
 src/atomic.ts   原子写入：同目录隐藏临时文件 + rename，失败不留半截文件
@@ -39,13 +40,14 @@ src/tag-syntax.ts  标签词法（前后端共用）：marked inline extension�
 src/note-links.ts  站内链接解析（前后端共用）：双链/嵌入目标解析、markdown 相对链接按笔记目录解析、token 树原始链接收集
 src/backlinks.ts   反链索引：复用 note-index.ts 的 revision 反向邻接表缓存（O(1) 查询），wikilink / embed / md-link 三种来源
 src/graph.ts       关系图谱构建：复用 note-index.ts 与序列化 ETag 缓存汇总全库笔记、悬空双链与标签节点及有向边
-src/vault.ts    纯函数式 vault 操作，所有守卫、YAML AST frontmatter 读写与可选 onChange 通知钩子
+src/vault.ts    纯函数式 vault 操作，所有守卫、YAML AST frontmatter 读写、`listNotes` 归档过滤与可选 onChange 通知钩子
+src/archive.ts  归档/取消归档纯移动操作（`archiveNote` / `unarchiveNote`），返回反链提醒并清理归档内空中间子目录
 src/trash.ts    回收站列举与还原（还原触发 onChange）
 src/events.ts   进程内 Vault 变更广播中心（VaultChangeHub）：MCP 即时推送 + 有 SSE 连接时按需轮询兜底 + 25s ping 心跳
-src/web.ts      纯只读 Web 静态服务、/api/notes、/api/note（If-None-Match 304）、/api/search、/api/tags、/api/asset（附件白名单 + etag）、/api/backlinks、/api/graph（If-None-Match 304）、/api/events（SSE）
-src/mcp.ts      MCP 工具注册（17 个工具）与工具调用审计记录
+src/web.ts      纯只读 Web 静态服务、/api/notes（含 archivedCount/archiveDir）、/api/note（If-None-Match 304 + archived）、/api/search、/api/tags、/api/asset（附件白名单 + etag）、/api/backlinks、/api/graph（双视图 If-None-Match 304）、/api/events（SSE），各查询路由均支持 `includeArchived=1`
+src/mcp.ts      MCP 工具注册（18 个工具）与工具调用审计记录
 src/http.ts     无状态 Streamable HTTP（POST /mcp + GET /healthz + 只读 Web/SSE），含 /mcp 异常与 SDK 拦截兜底审计，包装 server.close() 防 SSE 挂起
-src/config.ts   环境变量解析与启动守卫（pathsOverlap / PORT / AUTH_TOKEN / AUDIT_RETENTION_DAYS）
+src/config.ts   环境变量解析与启动守卫（pathsOverlap / ARCHIVE_DIR / PORT / AUTH_TOKEN / AUDIT_RETENTION_DAYS）
 src/index.ts    服务入口
 web/            Web 预览器源码（Vite + React + TS + marked + highlight.js + DOMPurify），构建时打包进 dist/web/
 ```
@@ -60,19 +62,19 @@ web/            Web 预览器源码（Vite + React + TS + marked + highlight.js 
 
 这是整个项目存在的理由，改任何写入路径前先读这一节：
 
-| 守卫                  | 行为                                                                                                                    |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| **没有整节替换**      | 不提供「按标题替换」。改局部只有 `notes_replace`（精确串）和 `notes_replace_lines`（行号区间）                          |
-| **唯一命中**          | `notes_replace` 的 `oldStr` 命中多处时直接报错，要求补上下文或显式 `all=true`                                           |
-| **不做 `$` 解释**     | 替换走 split/join，`$$` `$&` `$'` 原样落盘，不会被当成替换模式                                                          |
-| **etag 乐观锁**       | 覆盖已有文件必须带 `etag`；文件被改过则拒绝写入                                                                         |
-| **缩小守卫**          | `notes_write`（`overwrite` 模式）新内容不足原体积 50% 时拒绝，需显式 `allowShrink=true`                                 |
-| **写前快照**          | 所有写入先备份到 `SNAPSHOT_DIR`（vault 外），`notes_restore` 可还原；还原本身也先留快照                                 |
-| **原子落盘**          | 所有写目标都走 `atomic.ts` 的临时文件 + rename，磁盘满 / IO 错误时原文件分毫不动，也不会留下半截快照冒充有效历史        |
-| **每篇快照上限**      | 同一路径只留最近 30 份，超出时**写入成功后**才删最旧的（`DEFAULT_KEEP_PER_NOTE`）；写入失败不消耗历史；别的笔记不受牵连 |
-| **删除进回收站**      | `notes_delete` 拷贝到 `SNAPSHOT_DIR/trash/<原相对路径>` 再 unlink，`notes_trash` 可找回                                 |
-| **不提供覆盖式 move** | 目标已存在一律拒绝。覆盖已有笔记必须走 read → delete → write，没有一行开关                                              |
-| **trash 动作显式**    | 传了 `path` 时 `action` 必须写 `preview` 或 `restore`，漏写直接报错；「只看」和「真还原」不会混                         |
+| 守卫                  | 行为                                                                                                                         |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| **没有整节替换**      | 不提供「按标题替换」。改局部只有 `notes_replace`（精确串）和 `notes_replace_lines`（行号区间）                               |
+| **唯一命中**          | `notes_replace` 的 `oldStr` 命中多处时直接报错，要求补上下文或显式 `all=true`                                                |
+| **不做 `$` 解释**     | 替换走 split/join，`$$` `$&` `$'` 原样落盘，不会被当成替换模式                                                               |
+| **etag 乐观锁**       | 覆盖已有文件必须带 `etag`；文件被改过则拒绝写入                                                                              |
+| **缩小守卫**          | `notes_write`（`overwrite` 模式）新内容不足原体积 50% 时拒绝，需显式 `allowShrink=true`                                      |
+| **写前快照**          | 所有写入先备份到 `SNAPSHOT_DIR`（vault 外），`notes_restore` 可还原；还原本身也先留快照                                      |
+| **原子落盘**          | 所有写目标都走 `atomic.ts` 的临时文件 + rename，磁盘满 / IO 错误时原文件分毫不动，也不会留下半截快照冒充有效历史             |
+| **每篇快照上限**      | 同一路径只留最近 30 份，超出时**写入成功后**才删最旧的（`DEFAULT_KEEP_PER_NOTE`）；写入失败不消耗历史；别的笔记不受牵连      |
+| **删除进回收站**      | `notes_delete` 拷贝到 `SNAPSHOT_DIR/trash/<原相对路径>` 再 unlink，`notes_trash` 可找回                                      |
+| **不提供覆盖式 move** | 目标已存在一律拒绝（含 `notes_archive` 归档/取消归档与悬空软链冲突）。覆盖已有笔记必须走 read → delete → write，没有一行开关 |
+| **trash 动作显式**    | 传了 `path` 时 `action` 必须写 `preview` 或 `restore`，漏写直接报错；「只看」和「真还原」不会混                              |
 
 快照 id 形如 `20261126T084555-3aefd1--技术~运维~xxx.md`：时间戳 + 随机串 + `--` + 相对路径。路径编码可逆——斜杠换 `~`，`~` 自身转 `%7E`、`%` 转 `%25`，所以 `list()` 不需要额外索引文件就能还原原始路径，文件名里的 `~` 也不会被误解。当编码后路径超过 231 字节（常见文件系统单文件名 255B 上限减去 24B 前缀，如较深或较长的中文路径）时，自动回退为 `%h-<sha256前32位>` 并将原始路径原子写入同目录 `.path-<hash>`（因 `%` 已被转义为 `%25`，不会与普通路径冲突）。当 `trim()` 或 `prune()` 删光某个超长路径的所有快照时，自动回收不再被引用的孤儿 `.path-<hash>` 文件；`record(id)` 按文件名 $O(1)$ 直取，`list(relPath)` 先按编码路径预过滤再 `lstat`。
 
@@ -88,16 +90,17 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 | ---------------------- | ------------ | --------------------------------------------------------------------------------------------------- |
 | `VAULT_PATH`           | `/vault`     | vault 根目录，不存在则启动失败                                                                      |
 | `SNAPSHOT_DIR`         | `/snapshots` | 快照、回收站与审计日志目录，**必须在 vault 之外**                                                   |
+| `ARCHIVE_DIR`          | `Archive`    | vault 内归档目录名（相对 vault 根，支持中文与多层路径，禁止保留目录与符号链接逃逸）                 |
 | `PORT`                 | `3000`       | 监听端口                                                                                            |
 | `HOST`                 | `0.0.0.0`    | 监听地址                                                                                            |
 | `AUTH_TOKEN`           | 无           | 设置后 `/mcp` 必须带 `Authorization: Bearer <token>`；不设则**完全不校验身份**                      |
 | `AUDIT_RETENTION_DAYS` | `30`         | MCP 审计日志保留天数（`0–3650`），落盘于 `SNAPSHOT_DIR/audit/YYYY-MM-DD.jsonl`；`0` 表示仅写 stdout |
 
-`VAULT_PATH` 与 `SNAPSHOT_DIR` 在 `docker-compose.yml` 和 Dockerfile 的 `ENV` 中均有给定；`PORT` 仅在 Dockerfile 的 `ENV` 中设为 `3000`（compose 通过 `ports` 映射宿主机 `${HOST_BIND:-127.0.0.1}:${HOST_PORT:-3000}` 到容器 `:3000`）；`HOST` 两处都没设，走 `src/config.ts` 里的默认值 `0.0.0.0`，要改得往 compose 里加 `environment`。**`.env` 只影响 compose 变量插值**：`AUTH_TOKEN`、`HOST_BIND`（默认 `127.0.0.1`）、`HOST_PORT`（宿主机映射端口，默认 `3000`）、`VAULT_HOST_PATH`（宿主 vault 路径，默认 `./vault`）和 `AUDIT_RETENTION_DAYS`（留空默认 30，见 `.env.example`）。要改容器内的 vault 路径或进程监听配置，改 compose 文件。
+`VAULT_PATH` 与 `SNAPSHOT_DIR` 在 `docker-compose.yml` 和 Dockerfile 的 `ENV` 中均有给定；`PORT` 仅在 Dockerfile 的 `ENV` 中设为 `3000`（compose 通过 `ports` 映射宿主机 `${HOST_BIND:-127.0.0.1}:${HOST_PORT:-3000}` 到容器 `:3000`）；`HOST` 两处都没设，走 `src/config.ts` 里的默认值 `0.0.0.0`，要改得往 compose 里加 `environment`。**`.env` 只影响 compose 变量插值**：`AUTH_TOKEN`、`HOST_BIND`（默认 `127.0.0.1`）、`HOST_PORT`（宿主机映射端口，默认 `3000`）、`VAULT_HOST_PATH`（宿主 vault 路径，默认 `./vault`）、`ARCHIVE_DIR`（留空默认 `Archive`）和 `AUDIT_RETENTION_DAYS`（留空默认 30，见 `.env.example`）。要改容器内的 vault 路径或进程监听配置，改 compose 文件。
 
 ## 工具清单
 
-`notes_list` / `notes_read` / `notes_map` / `notes_search` / `notes_tags` / `notes_backlinks` / `notes_replace` / `notes_replace_lines` / `notes_append` / `notes_write` / `notes_frontmatter_set` / `notes_move` / `notes_delete` / `notes_snapshots` / `notes_snapshots_prune` / `notes_restore` / `notes_trash`
+`notes_list` / `notes_read` / `notes_map` / `notes_search` / `notes_tags` / `notes_backlinks` / `notes_replace` / `notes_replace_lines` / `notes_append` / `notes_write` / `notes_frontmatter_set` / `notes_move` / `notes_archive` / `notes_delete` / `notes_snapshots` / `notes_snapshots_prune` / `notes_restore` / `notes_trash`
 
 大文件先用 `notes_map` 只看标题大纲、总行数和行号（不回传全文），需要核对局部原文时用 `notes_read` 传 `startLine`/`endLine` 分段读取（返回的 `etag` 仍基于完整文件），再决定用 `notes_replace_lines` 或 `notes_replace`。
 
@@ -111,7 +114,7 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 
 **唯一来源是 `package.json` 的 `version`**，`src/version.ts` 读它，MCP 握手和 `/healthz` 都从这里取。不要在代码里另写字面量——有测试会校验三者一致。
 
-改动后必须升版本（semver）：行为变更 minor，修 bug patch，破坏工具签名 major。改完跑 `npm test`：两个版本一致性测试（MCP 握手、`/healthz` 各一条，都对着 `package.json` 比），加上 `test/mcp.test.ts` 里写死 17 个工具名的清单测试，会挡住漏改。
+改动后必须升版本（semver）：行为变更 minor，修 bug patch，破坏工具签名 major。改完跑 `npm test`：两个版本一致性测试（MCP 握手、`/healthz` 各一条，都对着 `package.json` 比），加上 `test/mcp.test.ts` 里写死 18 个工具名的清单测试，会挡住漏改。
 
 ## 客户端确认
 
@@ -121,7 +124,7 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 | ------------- | -------------------------------------------------------------------- | ----------------------- |
 | `read`        | list / read / map / search / tags / backlinks / snapshots            | `readOnlyHint: true`    |
 | `write`       | replace / replace_lines / append / frontmatter_set / restore / trash | `readOnlyHint: false`   |
-| `destructive` | delete / move / **write（整篇覆盖）** / snapshots_prune              | `destructiveHint: true` |
+| `destructive` | delete / move / archive / **write（整篇覆盖）** / snapshots_prune    | `destructiveHint: true` |
 
 **确认只能在客户端做**——MCP 协议里服务端没有「先问再执行」这个状态，要么执行要么拒绝。标注 `destructiveHint` 后由客户端（如 Claude Code）决定是否弹确认框，服务端不做拦截。所以真正的兜底仍是回收站 + 快照。
 
@@ -148,8 +151,8 @@ Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/ap
 ```json
 {
   "status": "ok",
-  "version": "1.0.0",
-  "tools": 17,
+  "version": "1.7.0",
+  "tools": 18,
   "uptimeSeconds": 120
 }
 ```

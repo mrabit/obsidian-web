@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { DEFAULT_ARCHIVE_DIR } from '../../src/archive-paths.ts'
 import { createNotePathIndex } from '../../src/note-links.ts'
 import { normalizeTagQuery } from '../../src/tag-syntax.ts'
 import {
@@ -11,7 +12,7 @@ import {
   fetchBacklinks,
   fetchGraph,
   fetchNote,
-  fetchNotes,
+  fetchNotesOverview,
   fetchTags,
   isAbortError,
   safeDecodeHash,
@@ -37,6 +38,7 @@ import { ancestorFolders } from './tree.ts'
 
 const THEME_KEY = 'obsidian-preview-theme'
 const EXPANDED_KEY = 'obsidian-preview-expanded'
+const SHOW_ARCHIVED_KEY = 'obsidian-preview-show-archived'
 const MOBILE_MEDIA_QUERY = '(max-width: 768px)'
 const TABLET_MEDIA_QUERY = '(min-width: 769px) and (max-width: 1024px)'
 
@@ -78,6 +80,14 @@ function loadInitialTheme(): 'dark' | 'light' {
     // ignore
   }
   return 'dark'
+}
+
+function loadInitialShowArchived(): boolean {
+  try {
+    return localStorage.getItem(SHOW_ARCHIVED_KEY) === '1'
+  } catch {
+    return false
+  }
 }
 
 function loadExpandedFolders(): Set<string> {
@@ -166,6 +176,11 @@ export function App() {
 
   const [notes, setNotes] = useState<NoteListItem[]>([])
   const [notePaths, setNotePaths] = useState<string[]>([])
+  const [showArchived, setShowArchived] = useState<boolean>(() => loadInitialShowArchived())
+  const showArchivedRef = useRef(showArchived)
+  showArchivedRef.current = showArchived
+  const [archivedCount, setArchivedCount] = useState(0)
+  const [archiveDir, setArchiveDir] = useState(DEFAULT_ARCHIVE_DIR)
   // 首次加载失败时的错误态（已有数据后后台刷新失败只记日志，不打断浏览）
   const [notesError, setNotesError] = useState<string | null>(null)
   const hasNotesRef = useRef(false)
@@ -233,8 +248,11 @@ export function App() {
     }
   }, [theme])
 
-  // 缓存全库路径索引：仅 notePaths 集合变化时重建，避免每次切笔记重复排序全库路径
-  const notePathIndex = useMemo(() => createNotePathIndex(notePaths), [notePaths])
+  // 缓存全库路径索引：仅 notePaths/archiveDir 变化时重建；短名双链活跃优先、归档兜底
+  const notePathIndex = useMemo(
+    () => createNotePathIndex(notePaths, { archiveDir }),
+    [notePaths, archiveDir],
+  )
 
   // 仅当正文内容或路径集合变化时重新渲染 Markdown（路径变更自动更新 [[双链]] 可解析状态）
   const rendered = useMemo(() => {
@@ -452,7 +470,7 @@ export function App() {
       const ac = new AbortController()
       abortsRef.current.graph = ac
       try {
-        const res = await fetchGraph(graphEtagRef.current, ac.signal)
+        const res = await fetchGraph(graphEtagRef.current, ac.signal, showArchivedRef.current)
         if (!graphGuardRef.current.isCurrent(token)) return true
         graphStaleRef.current = false
         if (res.status === 'not-modified') {
@@ -485,7 +503,7 @@ export function App() {
       const ac = new AbortController()
       abortsRef.current.backlink = ac
       try {
-        const next = await fetchBacklinks(path, ac.signal)
+        const next = await fetchBacklinks(path, ac.signal, showArchivedRef.current)
         if (!backlinkGuardRef.current.isCurrent(token)) return
         backlinksLoadedPathRef.current = path
         setBacklinks(next)
@@ -692,7 +710,7 @@ export function App() {
   const refreshTags = useCallback(async (): Promise<boolean> => {
     const token = tagGuardRef.current.next()
     try {
-      const nextTags = await fetchTags()
+      const nextTags = await fetchTags(undefined, showArchivedRef.current)
       if (!tagGuardRef.current.isCurrent(token)) return true
       setTags(nextTags)
       hasTagsRef.current = true
@@ -720,10 +738,16 @@ export function App() {
   }> => {
     const token = listGuardRef.current.next()
     try {
-      const nextNotes = await fetchNotes()
+      const {
+        notes: nextNotes,
+        archivedCount: nextArchivedCount,
+        archiveDir: nextArchiveDir,
+      } = await fetchNotesOverview({ includeArchived: showArchivedRef.current })
       if (!listGuardRef.current.isCurrent(token)) {
         return { ok: true, pathsChanged: false, metaChanged: false }
       }
+      setArchivedCount(nextArchivedCount)
+      setArchiveDir(nextArchiveDir)
       const nextPathSig = nextNotes.map((n) => n.path).join('\0')
       const nextListSig = nextNotes.map((n) => `${n.path}\0${n.bytes}\0${n.mtime}`).join('\n')
       const pathsChanged = nextPathSig !== lastPathSigRef.current
@@ -1107,6 +1131,32 @@ export function App() {
     showGraph(true)
   }, [closeMobileDrawer, showGraph])
 
+  const handleToggleShowArchived = useCallback(() => {
+    const next = !showArchivedRef.current
+    showArchivedRef.current = next
+    setShowArchived(next)
+    try {
+      localStorage.setItem(SHOW_ARCHIVED_KEY, next ? '1' : '0')
+    } catch {
+      // ignore
+    }
+    // 切换视图时必须重置图谱 ETag，防止误携带另一视图的 If-None-Match 命中 304
+    graphEtagRef.current = undefined
+    void refreshNotesList()
+    void refreshTags()
+    const loaded = navGateRef.current.getLoadedPath()
+    if (loaded && loaded === navGateRef.current.getDesiredPath() && currentEtagRef.current) {
+      void refreshBacklinks(loaded, { background: true })
+    }
+    if (isGraphVisibleRef.current) {
+      void refreshGraph({ background: hasGraphRef.current })
+    } else {
+      abortsRef.current.graph?.abort()
+      graphGuardRef.current.next()
+      graphStaleRef.current = true
+    }
+  }, [refreshNotesList, refreshTags, refreshBacklinks, refreshGraph])
+
   const handleJumpToHeading = useCallback(
     (id: string) => {
       setActiveHeadingId(id)
@@ -1149,6 +1199,10 @@ export function App() {
         onExpandAll={handleExpandAll}
         onCollapseAll={handleCollapseAll}
         onOpenNote={handleSidebarOpenNote}
+        showArchived={showArchived}
+        archivedCount={archivedCount}
+        archiveDir={archiveDir}
+        onToggleShowArchived={handleToggleShowArchived}
       />
 
       <NoteView

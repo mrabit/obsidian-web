@@ -230,6 +230,7 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
   const vaultCtx: VaultCtx = {
     root: opts.root,
     snapshots: opts.snapshots,
+    ...(opts.archiveDir !== undefined ? { archiveDir: opts.archiveDir } : {}),
     onChange: (ev) => {
       hub.notify(ev)
       opts.onChange?.(ev)

@@ -10,6 +10,7 @@ import {
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isArchivedPath } from './archive-paths.ts'
 import { findBacklinks } from './backlinks.ts'
 import type { VaultChangeHub } from './events.ts'
 import { buildVaultGraphSerialized } from './graph.ts'
@@ -18,7 +19,7 @@ import { isExcluded, resolveNotePath, resolveWithin, VaultPathError } from './pa
 import { SearchAbortedError, searchNotes } from './search.ts'
 import { buildTagIndex, expandTagPaths } from './tags.ts'
 import { normalizeTagQuery } from './tag-syntax.ts'
-import { VaultError, listNotes, readNote, type VaultCtx } from './vault.ts'
+import { VaultError, archiveDirOf, listNotes, readNote, type VaultCtx } from './vault.ts'
 
 export interface WebHandlerOptions {
   ctx: VaultCtx
@@ -178,11 +179,12 @@ interface CachedAssetEtag {
 const ASSET_ETAG_CACHE_LIMIT = 2000
 const assetEtagCache = new Map<string, CachedAssetEtag>()
 
-function assetNameCacheOf(root: string): Map<string, string> {
-  let cache = assetNameCache.get(root)
+function assetNameCacheOf(root: string, archiveDir: string): Map<string, string> {
+  const key = `${root}\0${archiveDir.toLowerCase()}`
+  let cache = assetNameCache.get(key)
   if (!cache) {
     cache = new Map()
-    assetNameCache.set(root, cache)
+    assetNameCache.set(key, cache)
   }
   return cache
 }
@@ -227,9 +229,21 @@ function setCachedAssetEtag(abs: string, st: Stats, etag: string): void {
 
 /**
  * 附件名全库搜索：Obsidian 的 `![[a.png]]` 嵌入通常不带路径，按文件名大小写不敏感、
- * 字典序取第一个命中。不跟随符号链接、跳过保留目录，异常目录容错跳过。
+ * 活跃目录优先、归档目录兜底（同桶内按字典序取第一个命中）。不跟随符号链接、跳过保留目录，异常目录容错跳过。
  */
-function findAssetByName(root: string, name: string): string | null {
+function isBetterAssetCandidate(
+  candidate: string,
+  current: string | null,
+  archiveDir: string,
+): boolean {
+  if (current === null) return true
+  const candArchived = isArchivedPath(candidate, archiveDir)
+  const currArchived = isArchivedPath(current, archiveDir)
+  if (candArchived !== currArchived) return !candArchived
+  return candidate.localeCompare(current) < 0
+}
+
+function findAssetByName(root: string, name: string, archiveDir: string): string | null {
   const wanted = name.trim().replace(/\\/g, '/').toLowerCase()
   if (!wanted || wanted.includes('/') || wanted.includes('\0')) return null
   if (!existsSync(root)) return null
@@ -240,7 +254,7 @@ function findAssetByName(root: string, name: string): string | null {
   }
 
   // 快路径：命中缓存且整条祖先路径仍安全落在 root 内（防祖先目录被替换为软链）、目标非软链且仍为文件
-  const cache = assetNameCacheOf(root)
+  const cache = assetNameCacheOf(root, archiveDir)
   const cachedRel = cache.get(wanted)
   if (cachedRel !== undefined) {
     try {
@@ -284,7 +298,7 @@ function findAssetByName(root: string, name: string): string | null {
         !entry.isSocket()
       if (isKnownFile) {
         if (entry.name.toLowerCase() === wanted) {
-          if (found === null || rel.localeCompare(found) < 0) found = rel
+          if (isBetterAssetCandidate(rel, found, archiveDir)) found = rel
         }
       } else if (isUnknownType) {
         // 兼容返回 DT_UNKNOWN 的文件系统（部分 XFS / NFS / SMB / FUSE 挂载卷）
@@ -299,7 +313,7 @@ function findAssetByName(root: string, name: string): string | null {
           if (isExcluded(rel)) continue
           walk(join(absDir, entry.name), rel)
         } else if (st.isFile() && entry.name.toLowerCase() === wanted) {
-          if (found === null || rel.localeCompare(found) < 0) found = rel
+          if (isBetterAssetCandidate(rel, found, archiveDir)) found = rel
         }
       }
     }
@@ -401,6 +415,11 @@ function serveVaultAsset(
   res.end(buf)
 }
 
+function parseIncludeArchived(url: URL): boolean {
+  const raw = url.searchParams.get('includeArchived')
+  return raw === '1' || raw === 'true'
+}
+
 /**
  * 处理只读 Web 前端与 /api/* 路由。
  * 命中并完成响应返回 true；未命中返回 false，由上层继续返回 404。
@@ -465,8 +484,33 @@ export async function handleWebRequest(
       sendMethodNotAllowed(res, 'GET, HEAD')
       return true
     }
-    const notes = listNotes(opts.ctx, { limit: Infinity })
-    sendJson(res, 200, { notes, total: notes.length }, method === 'HEAD')
+    try {
+      const includeArchived = parseIncludeArchived(url)
+      const archiveDir = archiveDirOf(opts.ctx)
+      const allNotes = listNotes(opts.ctx, { includeArchived: true, limit: Infinity })
+      let archivedCount = 0
+      const activeNotes = includeArchived ? allNotes : []
+      for (const note of allNotes) {
+        if (isArchivedPath(note.path, archiveDir)) {
+          archivedCount += 1
+        } else if (!includeArchived) {
+          activeNotes.push(note)
+        }
+      }
+      const notes = includeArchived ? allNotes : activeNotes
+      sendJson(
+        res,
+        200,
+        { notes, total: notes.length, archivedCount, archiveDir },
+        method === 'HEAD',
+      )
+    } catch (err) {
+      if (err instanceof VaultPathError || err instanceof VaultError) {
+        sendJson(res, 400, { error: err.message }, method === 'HEAD')
+        return true
+      }
+      throw err
+    }
     return true
   }
 
@@ -522,6 +566,7 @@ export async function handleWebRequest(
     const limitParam = url.searchParams.get('limit')?.trim()
     const limitRaw = limitParam ? Number(limitParam) : 100
     const limit = Number.isFinite(limitRaw) ? Math.min(200, Math.max(1, Math.trunc(limitRaw))) : 100
+    const includeArchived = parseIncludeArchived(url)
 
     const ac = new AbortController()
     const onClose = () => {
@@ -536,6 +581,7 @@ export async function handleWebRequest(
         ignoreCase,
         contextLines: mode === 'path' ? 0 : 1,
         limit,
+        includeArchived,
         signal: ac.signal,
       })
       if (!res.destroyed && !res.writableEnded) {
@@ -562,7 +608,8 @@ export async function handleWebRequest(
       return true
     }
     try {
-      const tags = buildTagIndex(opts.ctx)
+      const includeArchived = parseIncludeArchived(url)
+      const tags = buildTagIndex(opts.ctx, { includeArchived })
       const tagParam = url.searchParams.get('tag')
       if (tagParam !== null) {
         const tag = normalizeTagQuery(tagParam)
@@ -609,9 +656,14 @@ export async function handleWebRequest(
         serveVaultAsset(req, res, null, method === 'HEAD')
         return true
       }
-      serveVaultAsset(req, res, findAssetByName(opts.ctx.root, rawName), method === 'HEAD')
+      serveVaultAsset(
+        req,
+        res,
+        findAssetByName(opts.ctx.root, rawName, archiveDirOf(opts.ctx)),
+        method === 'HEAD',
+      )
     } catch (err) {
-      if (err instanceof VaultPathError) {
+      if (err instanceof VaultPathError || err instanceof VaultError) {
         sendJson(res, 400, { error: err.message }, method === 'HEAD')
         return true
       }
@@ -631,8 +683,14 @@ export async function handleWebRequest(
       return true
     }
     try {
+      const includeArchived = parseIncludeArchived(url)
       const { rel } = resolveNotePath(opts.ctx.root, relPath)
-      sendJson(res, 200, { path: rel, backlinks: findBacklinks(opts.ctx, rel) }, method === 'HEAD')
+      sendJson(
+        res,
+        200,
+        { path: rel, backlinks: findBacklinks(opts.ctx, rel, { includeArchived }) },
+        method === 'HEAD',
+      )
     } catch (err) {
       if (err instanceof VaultPathError || err instanceof VaultError) {
         sendJson(res, 400, { error: err.message }, method === 'HEAD')
@@ -649,7 +707,8 @@ export async function handleWebRequest(
       return true
     }
     try {
-      const { body, etag } = buildVaultGraphSerialized(opts.ctx)
+      const includeArchived = parseIncludeArchived(url)
+      const { body, etag } = buildVaultGraphSerialized(opts.ctx, { includeArchived })
       const etagHeader = `"${etag}"`
       const inm = req.headers['if-none-match']
       if (etagMatchesHeader(typeof inm === 'string' ? inm : undefined, etag)) {
