@@ -4,6 +4,20 @@ Obsidian Vault 的 **MCP Server** + 同端口内置**纯只读 Web 预览器**�
 
 直接读写本地 Vault 中的 Markdown 文件，**不依赖 Obsidian 客户端与 Local REST API 插件**，可跑在无头服务器 / 容器里；Agent 写入或外部改盘时，预览器实时刷新。
 
+## 界面预览
+
+**三栏阅读与右栏局部图谱**
+
+![三栏阅读与局部图谱](docs/screenshots/desktop-preview.png)
+
+**全局关系图谱（多目录着色、标签节点与实时力学设置）**
+
+![全局关系图谱](docs/screenshots/desktop-graph.png)
+
+**移动端响应式抽屉（375px）**
+
+<img src="docs/screenshots/mobile-preview.png" alt="移动端响应式抽屉与局部图谱" width="320" />
+
 ## 核心特性
 
 ### 只读 Web 预览器
