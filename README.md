@@ -1,8 +1,8 @@
 # obsidian-web
 
-![Version](https://img.shields.io/badge/version-1.5.0-6c5ce7)
+![Version](https://img.shields.io/badge/version-1.6.0-6c5ce7)
 ![License](https://img.shields.io/badge/license-MIT-2ea44f)
-![Node](https://img.shields.io/badge/node-%3E%3D22-339933)
+![Node](https://img.shields.io/badge/node-%3E%3D22.5-339933)
 ![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-0284c7)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ed)
 
@@ -51,7 +51,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"
 # VAULT_HOST_PATH=/path/to/your/vault
 ```
 
-2. 构建并启动服务（默认映射宿主机 `:3000 -> :3000`，可在 `.env` 中通过 `HOST_PORT` 调整宿主机端口）：
+2. 构建并启动服务（默认仅绑定宿主机 `127.0.0.1:3000 -> :3000`，可在 `.env` 中通过 `HOST_BIND` / `HOST_PORT` 调整）：
 
 ```bash
 docker compose up -d --build
@@ -110,6 +110,7 @@ curl http://127.0.0.1:3000/healthz
 
 | 变量                   | 默认值       | 说明                                                                                            |
 | ---------------------- | ------------ | ----------------------------------------------------------------------------------------------- |
+| `HOST_BIND`            | `127.0.0.1`  | 仅 Docker Compose `.env` 插值用：宿主机绑定地址（需跨机直连时可设 `0.0.0.0`）                   |
 | `HOST_PORT`            | `3000`       | 仅 Docker Compose `.env` 插值用：宿主机映射端口（映射到容器 `:3000`）                           |
 | `VAULT_HOST_PATH`      | `./vault`    | 仅 Docker Compose `.env` 插值用：宿主机 Vault 路径（挂载至容器 `/vault`）                       |
 | `VAULT_PATH`           | `/vault`     | 进程内 Vault 根目录，不存在则启动失败                                                           |
@@ -119,7 +120,7 @@ curl http://127.0.0.1:3000/healthz
 | `AUTH_TOKEN`           | 无           | 设置后 `/mcp` 与 `/mcp/` 强制校验 `Authorization: Bearer <token>`；未设则不校验身份             |
 | `AUDIT_RETENTION_DAYS` | `30`         | MCP 审计日志保留天数（`0–3650`）；落盘于 `SNAPSHOT_DIR/audit/YYYY-MM-DD.jsonl`，`0` 仅写 stdout |
 
-> Docker Compose 模式下，`.env` 仅参与 `HOST_PORT`、`VAULT_HOST_PATH`、`AUTH_TOKEN`、`AUDIT_RETENTION_DAYS` 四个变量的插值；修改容器内路径或进程监听配置请直接调整 `docker-compose.yml`。
+> Docker Compose 模式下，`.env` 仅参与 `HOST_BIND`、`HOST_PORT`、`VAULT_HOST_PATH`、`AUTH_TOKEN`、`AUDIT_RETENTION_DAYS` 五个变量的插值；容器默认启用 `init`、`read_only`、`cap_drop: ALL`、`no-new-privileges` 与 JSON 日志轮转（Linux/NAS 按需在 `docker-compose.yml` 取消注释 `user` 映射宿主机 UID:GID）。修改容器内路径或进程监听配置请直接调整 `docker-compose.yml`。
 
 <details>
 <summary><strong>HTTP 路由与只读 API</strong></summary>
@@ -144,7 +145,7 @@ curl http://127.0.0.1:3000/healthz
 
 ## 本地开发
 
-要求 Node.js 22+：
+要求 Node.js 22.5+：
 
 ```bash
 npm install

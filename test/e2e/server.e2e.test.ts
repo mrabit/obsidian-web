@@ -442,18 +442,31 @@ test('E2E: dist/index.js 同时提供 Web 只读预览、实时 SSE 推送，并
       AUTH_TOKEN: authToken,
     })
 
-    // 1. 静态前端构建产物正常可访问，免 AUTH_TOKEN
+    // 1. 静态前端构建产物正常可访问（带内容哈希 + immutable 强缓存 + 304），免 AUTH_TOKEN
     const htmlRes = await fetch(`${proc.baseUrl}/`)
     assert.equal(htmlRes.status, 200)
     assert.match(htmlRes.headers.get('content-type') ?? '', /text\/html/)
-    assert.match(await htmlRes.text(), /\/assets\/app\.js/)
+    const html = await htmlRes.text()
+    const jsMatch = /src="(\/assets\/[^"]+\.js)"/.exec(html)
+    const cssMatch = /href="(\/assets\/[^"]+\.css)"/.exec(html)
+    assert.ok(jsMatch, `index.html 应引用带哈希 JS 资源: ${html}`)
+    assert.ok(cssMatch, `index.html 应引用带哈希 CSS 资源: ${html}`)
 
-    const jsRes = await fetch(`${proc.baseUrl}/assets/app.js`)
+    const jsRes = await fetch(`${proc.baseUrl}${jsMatch[1]}`)
     assert.equal(jsRes.status, 200)
+    assert.match(jsRes.headers.get('cache-control') ?? '', /immutable/)
+    const jsEtag = jsRes.headers.get('etag')
+    assert.ok(jsEtag, '静态资源应返回 ETag')
     assert.ok((await jsRes.text()).length > 1000)
 
-    const cssRes = await fetch(`${proc.baseUrl}/assets/app.css`)
+    const js304 = await fetch(`${proc.baseUrl}${jsMatch[1]}`, {
+      headers: { 'if-none-match': jsEtag },
+    })
+    assert.equal(js304.status, 304)
+
+    const cssRes = await fetch(`${proc.baseUrl}${cssMatch[1]}`)
     assert.equal(cssRes.status, 200)
+    assert.match(cssRes.headers.get('cache-control') ?? '', /immutable/)
     assert.ok((await cssRes.text()).length > 500)
 
     // 2. 只读 API 可用，且 /mcp 无 token 仍返回 401
@@ -532,12 +545,16 @@ test('E2E: dist/index.js 同时提供 Web 只读预览、实时 SSE 推送，并
       let buf = ''
       const deadline = Date.now() + timeoutMs
       while (Date.now() < deadline) {
+        const remaining = Math.max(10, deadline - Date.now())
+        let timer: ReturnType<typeof setTimeout> | undefined
         const chunk = await Promise.race([
           reader.read(),
-          new Promise<{ done: true; value: undefined }>((resolve) =>
-            setTimeout(() => resolve({ done: true, value: undefined }), 100),
-          ),
-        ])
+          new Promise<{ done: true; value: undefined }>((resolve) => {
+            timer = setTimeout(() => resolve({ done: true, value: undefined }), remaining)
+          }),
+        ]).finally(() => {
+          if (timer !== undefined) clearTimeout(timer)
+        })
         if (chunk.value) {
           buf += decoder.decode(chunk.value, { stream: true })
           if (buf.includes(needle)) return buf

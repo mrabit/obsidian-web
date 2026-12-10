@@ -8,6 +8,7 @@ import {
   readFileSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs'
@@ -217,11 +218,41 @@ test('list 同一秒内多次保存也严格按创建顺序倒序', () => {
     const abs = sb.write('a.md', 'v0')
     const store = new SnapshotStore(sb.snapshots, sb.vault, 100)
     const ids: string[] = []
-    for (let i = 0; i < 5; i++) ids.push(store.save(abs, 'a.md')!)
+    // 显式赋予同一秒内递增的亚秒 mtime，避免在 Linux ext4/tmpfs 粗粒度时钟 tick 下出现同 mtime 抖动
+    const baseSec = Math.floor(Date.now() / 1000) * 1000
+    for (let i = 0; i < 5; i++) {
+      const id = store.save(abs, 'a.md')!
+      ids.push(id)
+      const t = new Date(baseSec + i * 20)
+      utimesSync(join(sb.snapshots, id), t, t)
+    }
 
     assert.deepEqual(
       store.list().map((s) => s.id),
       [...ids].reverse(),
+    )
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('restore 当目标路径已被外部替换为目录时报错且不暴露宿主机绝对路径', () => {
+  const sb = makeSandbox()
+  try {
+    const abs = sb.write('a.md', 'v0')
+    const store = new SnapshotStore(sb.snapshots, sb.vault)
+    const id = store.save(abs, 'a.md')!
+    unlinkSync(abs)
+    mkdirSync(abs)
+
+    assert.throws(
+      () => store.restore(id),
+      (err: unknown) => {
+        assert.ok(err instanceof Error)
+        assert.match(err.message, /不是普通文件/)
+        assert.ok(!err.message.includes(sb.vault), '错误信息不得包含宿主机绝对路径')
+        return true
+      },
     )
   } finally {
     sb.cleanup()

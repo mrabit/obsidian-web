@@ -1,6 +1,7 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   createLatestRequestGuard,
+  isAbortError,
   searchVault,
   type NoteListItem,
   type SearchHitItem,
@@ -96,6 +97,7 @@ const TreeBranch = memo(function TreeBranch({
                 className="tree-row tree-folder-row"
                 style={{ paddingLeft: indent }}
                 data-toggle-folder={node.path}
+                aria-expanded={isOpen}
                 onClick={() => onToggleFolder(node.path)}
               >
                 <span className="tree-chevron" aria-hidden="true">
@@ -103,16 +105,18 @@ const TreeBranch = memo(function TreeBranch({
                 </span>
                 <span className="tree-label">{node.name}</span>
               </button>
-              <div className="tree-children">
-                <TreeBranch
-                  nodes={node.children}
-                  depth={depth + 1}
-                  expandedFolders={expandedFolders}
-                  currentPath={currentPath}
-                  onToggleFolder={onToggleFolder}
-                  onOpenNote={onOpenNote}
-                />
-              </div>
+              {isOpen ? (
+                <div className="tree-children">
+                  <TreeBranch
+                    nodes={node.children}
+                    depth={depth + 1}
+                    expandedFolders={expandedFolders}
+                    currentPath={currentPath}
+                    onToggleFolder={onToggleFolder}
+                    onOpenNote={onOpenNote}
+                  />
+                </div>
+              ) : null}
             </div>
           )
         }
@@ -136,7 +140,7 @@ const TreeBranch = memo(function TreeBranch({
   )
 })
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   collapsed,
   activeTab,
   searchFocusSeq,
@@ -174,6 +178,7 @@ export function Sidebar({
   const [activeHitKey, setActiveHitKey] = useState<string | null>(null)
 
   const tree = useMemo(() => buildNoteTree(notes), [notes])
+  const handleTreeOpenNote = useCallback((path: string) => onOpenNote(path), [onOpenNote])
 
   // 仅当用户主动切换笔记时滚动高亮项进视野，后台刷新不打断侧栏浏览
   useEffect(() => {
@@ -201,10 +206,17 @@ export function Sidebar({
       setActiveHitKey(null)
       return
     }
+    const ac = new AbortController()
     const timer = setTimeout(() => {
       setSearchStatus('搜索中...')
       const ignoreCase = !caseSensitive
-      void searchVault({ query: trimmed, mode: searchMode, ignoreCase, limit: 100 })
+      void searchVault({
+        query: trimmed,
+        mode: searchMode,
+        ignoreCase,
+        limit: 100,
+        signal: ac.signal,
+      })
         .then((result) => {
           if (!searchGuardRef.current.isCurrent(token)) return
           setHits(result)
@@ -221,11 +233,14 @@ export function Sidebar({
           }
         })
         .catch((err) => {
-          if (!searchGuardRef.current.isCurrent(token)) return
+          if (isAbortError(err) || !searchGuardRef.current.isCurrent(token)) return
           setSearchStatus(err instanceof Error ? err.message : '搜索失败')
         })
     }, 200)
-    return () => clearTimeout(timer)
+    return () => {
+      clearTimeout(timer)
+      ac.abort()
+    }
   }, [query, searchMode, caseSensitive])
 
   const groupedHits = useMemo(() => {
@@ -243,6 +258,7 @@ export function Sidebar({
       id="sidebar-left"
       className={`sidebar sidebar-left${collapsed ? ' is-collapsed' : ''}`}
       aria-label="导航侧边栏"
+      inert={collapsed || undefined}
     >
       <div className="sidebar-header">
         <button
@@ -271,30 +287,36 @@ export function Sidebar({
       <div className="sidebar-tabs" role="tablist">
         <button
           type="button"
+          id="tab-files"
           className={`tab-btn${activeTab === 'files' ? ' is-active' : ''}`}
           data-tab="files"
           role="tab"
           aria-selected={activeTab === 'files'}
+          aria-controls="panel-files"
           onClick={() => onTabChange('files')}
         >
           文件
         </button>
         <button
           type="button"
+          id="tab-search"
           className={`tab-btn${activeTab === 'search' ? ' is-active' : ''}`}
           data-tab="search"
           role="tab"
           aria-selected={activeTab === 'search'}
+          aria-controls="panel-search"
           onClick={() => onTabChange('search')}
         >
           搜索
         </button>
         <button
           type="button"
+          id="tab-tags"
           className={`tab-btn${activeTab === 'tags' ? ' is-active' : ''}`}
           data-tab="tags"
           role="tab"
           aria-selected={activeTab === 'tags'}
+          aria-controls="panel-tags"
           onClick={() => onTabChange('tags')}
         >
           标签
@@ -303,6 +325,8 @@ export function Sidebar({
 
       <section
         id="panel-files"
+        role="tabpanel"
+        aria-labelledby="tab-files"
         className={`sidebar-panel${activeTab === 'files' ? ' is-active' : ''}`}
       >
         <div className="tree-toolbar">
@@ -345,7 +369,7 @@ export function Sidebar({
               expandedFolders={expandedFolders}
               currentPath={currentPath}
               onToggleFolder={onToggleFolder}
-              onOpenNote={(p) => onOpenNote(p)}
+              onOpenNote={handleTreeOpenNote}
             />
           </nav>
         )}
@@ -353,6 +377,8 @@ export function Sidebar({
 
       <section
         id="panel-search"
+        role="tabpanel"
+        aria-labelledby="tab-search"
         className={`sidebar-panel${activeTab === 'search' ? ' is-active' : ''}`}
       >
         <div className="search-controls">
@@ -362,6 +388,7 @@ export function Sidebar({
             type="search"
             className="search-input"
             placeholder="搜索笔记内容或文件名..."
+            aria-label="搜索笔记内容或文件名"
             autoComplete="off"
             spellCheck={false}
             value={query}
@@ -397,7 +424,7 @@ export function Sidebar({
             </label>
           </div>
         </div>
-        <div id="search-status" className="search-status">
+        <div id="search-status" className="search-status" role="status">
           {searchStatus}
         </div>
         <div id="search-results" className="search-results">
@@ -452,6 +479,8 @@ export function Sidebar({
 
       <section
         id="panel-tags"
+        role="tabpanel"
+        aria-labelledby="tab-tags"
         className={`sidebar-panel${activeTab === 'tags' ? ' is-active' : ''}`}
       >
         <TagPanel
@@ -467,4 +496,4 @@ export function Sidebar({
       </section>
     </aside>
   )
-}
+})

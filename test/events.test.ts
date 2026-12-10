@@ -115,7 +115,6 @@ test('VaultChangeHub 在防抖窗口内合并多次写入并推送给全部订�
   const sb = makeSandbox()
   const hub = new VaultChangeHub({
     root: sb.vault,
-    snapshots: sb.snapshots,
     watchIntervalMs: 10_000,
     heartbeatIntervalMs: 10_000,
     debounceMs: 30,
@@ -160,7 +159,6 @@ test('VaultChangeHub 有订阅者时通过轮询感知外部磁盘改动，且 n
   sb.write('init.md', 'hello\n')
   const hub = new VaultChangeHub({
     root: sb.vault,
-    snapshots: sb.snapshots,
     watchIntervalMs: 40,
     heartbeatIntervalMs: 10_000,
     debounceMs: 15,
@@ -223,7 +221,6 @@ test('VaultChangeHub 强制 maxClients 上限、定期发送 ping 心跳、close
   const sb = makeSandbox()
   const hub = new VaultChangeHub({
     root: sb.vault,
-    snapshots: sb.snapshots,
     watchIntervalMs: 10_000,
     heartbeatIntervalMs: 35,
     debounceMs: 10,

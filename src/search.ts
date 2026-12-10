@@ -7,11 +7,24 @@ import { VaultError, listNotes, type VaultCtx } from './vault.ts'
 /** 正则长度上限，降低复杂模式带来的回溯风险 */
 const MAX_REGEX_LENGTH = 500
 
+/** 非正则字面量查询词长度上限，避免传参触发 E2BIG */
+const MAX_FIXED_QUERY_LENGTH = 4096
+
 /** 单行回传最大字符数 */
 const MAX_LINE_CHARS = 300
 
 /** 上下文行上限 */
 export const MAX_CONTEXT_LINES = 5
+
+/** ripgrep 单次搜索默认超时（ms） */
+const DEFAULT_RG_TIMEOUT_MS = 30_000
+
+export class SearchAbortedError extends Error {
+  constructor() {
+    super('搜索已取消')
+    this.name = 'SearchAbortedError'
+  }
+}
 
 export interface SearchHit {
   path: string
@@ -33,6 +46,10 @@ export interface SearchOptions {
   engine?: 'auto' | 'rg' | 'js'
   /** 覆盖 ripgrep 可执行文件路径（主要用于测试） */
   rgBin?: string
+  /** 可选取消信号（客户端断连时立即中止后台 ripgrep 子进程） */
+  signal?: AbortSignal
+  /** ripgrep 子进程超时（ms），默认 30000 */
+  timeoutMs?: number
 }
 
 /** 缓存本环境 ripgrep 可用性：null=未检测，false=未安装 */
@@ -63,7 +80,6 @@ export function isUnsafeRegex(pattern: string): boolean {
   interface GroupState {
     hasQuantifier: boolean
     hasAlternation: boolean
-    hasWildcardOrClass: boolean
   }
   const stack: GroupState[] = []
   let inClass = false
@@ -72,10 +88,6 @@ export function isUnsafeRegex(pattern: string): boolean {
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]
     if (ch === '\\') {
-      const next = pattern[i + 1]
-      if (next && 'dDwWsS'.includes(next) && stack.length > 0) {
-        stack[stack.length - 1].hasWildcardOrClass = true
-      }
       i++
       continue
     }
@@ -85,11 +97,9 @@ export function isUnsafeRegex(pattern: string): boolean {
     }
     if (ch === '[') {
       inClass = true
-      if (stack.length > 0) stack[stack.length - 1].hasWildcardOrClass = true
       continue
     }
     if (ch === '.') {
-      if (stack.length > 0) stack[stack.length - 1].hasWildcardOrClass = true
       if (pattern[i + 1] === '*' || pattern[i + 1] === '+') {
         unboundedWildcardCount++
         if (unboundedWildcardCount >= 3) return true
@@ -97,7 +107,7 @@ export function isUnsafeRegex(pattern: string): boolean {
       continue
     }
     if (ch === '(') {
-      stack.push({ hasQuantifier: false, hasAlternation: false, hasWildcardOrClass: false })
+      stack.push({ hasQuantifier: false, hasAlternation: false })
       continue
     }
     if (ch === '|') {
@@ -109,13 +119,13 @@ export function isUnsafeRegex(pattern: string): boolean {
       const outerQuant = isRepetitionQuantifier(pattern, i + 1)
       if (group && outerQuant) {
         if (group.hasQuantifier) return true
-        // 带分支且含字符类/通配符的重复组极易重叠回溯，如 (\w|[a-z])+ / (.|\n)+
-        if (group.hasAlternation && group.hasWildcardOrClass) return true
+        // 重复组内含分支（含嵌套分支组，如 ((a|a))+、(a|aa)+）容易触发指数级重叠回溯
+        if (group.hasAlternation) return true
       }
       if (stack.length > 0 && group) {
         const parent = stack[stack.length - 1]
         if (group.hasQuantifier || outerQuant) parent.hasQuantifier = true
-        if (group.hasWildcardOrClass) parent.hasWildcardOrClass = true
+        if (group.hasAlternation) parent.hasAlternation = true
       }
       continue
     }
@@ -244,9 +254,11 @@ export function createRgCollector(opts: {
   let currentExcluded = false
   let fileLines = new Map<number, string>()
   let fileMatches: number[] = []
+  let stopAfterLine: number | null = null
   let limitReached = false
 
   const flush = (): void => {
+    stopAfterLine = null
     if (currentRel === null || currentExcluded || fileMatches.length === 0) {
       fileLines = new Map()
       fileMatches = []
@@ -312,13 +324,26 @@ export function createRgCollector(opts: {
       if (!data || typeof data.line_number !== 'number' || typeof data.lines?.text !== 'string') {
         return
       }
+      // 已攒够 limit 且后文上下文行全部收齐后，遇到更大行号直接冲刷并早停，不再读完整篇大文件
+      if (stopAfterLine !== null && data.line_number > stopAfterLine) {
+        flush()
+        return
+      }
       fileLines.set(data.line_number, trimLine(data.lines.text))
       if (ev.type === 'match') {
         fileMatches.push(data.line_number)
-        // 无上下文行且已攒够 limit 时直接冲刷并提前中止 rg
-        if (opts.contextLines === 0 && hits.length + fileMatches.length >= opts.limit) {
-          flush()
+        if (hits.length + fileMatches.length >= opts.limit) {
+          if (opts.contextLines === 0) {
+            flush()
+            return
+          } else if (stopAfterLine === null) {
+            stopAfterLine = data.line_number + opts.contextLines
+          }
         }
+      }
+      // ripgrep 单文件内行号严格递增：收齐第 limit 条命中的最后一行后文即可立刻早停
+      if (stopAfterLine !== null && data.line_number >= stopAfterLine) {
+        flush()
       }
     }
   }
@@ -345,10 +370,15 @@ function searchWithRg(
     contextLines: number
     limit: number
     rgBin?: string
+    signal?: AbortSignal
+    timeoutMs?: number
   },
 ): Promise<SearchHit[]> {
   if (opts.regex && opts.query.length > MAX_REGEX_LENGTH) {
     throw new VaultError(`正则长度超过上限（最多 ${MAX_REGEX_LENGTH} 字符）`)
+  }
+  if (opts.signal?.aborted) {
+    throw new SearchAbortedError()
   }
 
   const bin = opts.rgBin ?? 'rg'
@@ -379,6 +409,44 @@ function searchWithRg(
     let stdoutBuf = ''
     let stderr = ''
     let settled = false
+
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_RG_TIMEOUT_MS
+    let timer: ReturnType<typeof setTimeout> | null = null
+
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      child.kill('SIGTERM')
+      reject(new SearchAbortedError())
+    }
+
+    const cleanup = (): void => {
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      opts.signal?.removeEventListener('abort', onAbort)
+    }
+
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        onAbort()
+        return
+      }
+      opts.signal.addEventListener('abort', onAbort, { once: true })
+    }
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        cleanup()
+        child.kill('SIGTERM')
+        reject(new VaultError(`搜索超时（超过 ${timeoutMs}ms）`))
+      }, timeoutMs)
+      timer.unref()
+    }
 
     const collector = createRgCollector({
       vaultRoot: ctx.root,
@@ -412,6 +480,7 @@ function searchWithRg(
     child.on('error', (err: NodeJS.ErrnoException) => {
       if (settled) return
       settled = true
+      cleanup()
       if (err.code === 'ENOENT') {
         if (!opts.rgBin) rgAvailable = false
         reject(new RgUnavailableError())
@@ -423,6 +492,7 @@ function searchWithRg(
     child.on('close', (code) => {
       if (settled) return
       settled = true
+      cleanup()
       if (stdoutBuf.trim() && !collector.limitReached) collector.pushLine(stdoutBuf.trim())
       collector.flush()
       if (collector.limitReached || code === 0 || code === 1) {
@@ -436,17 +506,24 @@ function searchWithRg(
 }
 
 export async function searchNotes(ctx: VaultCtx, opts: SearchOptions): Promise<SearchHit[]> {
+  if (opts.query.includes('\0')) {
+    throw new VaultError('查询词不能包含空字节 (NUL)')
+  }
   const limit = opts.limit ?? 50
   const contextLines = opts.contextLines ?? 0
   if (!Number.isInteger(contextLines) || contextLines < 0 || contextLines > MAX_CONTEXT_LINES) {
     throw new VaultError(`contextLines 必须为 0 到 ${MAX_CONTEXT_LINES} 之间的整数`)
   }
   const regex = Boolean(opts.regex)
+  if (!regex && opts.query.length > MAX_FIXED_QUERY_LENGTH) {
+    throw new VaultError(`查询词长度超过上限（最多 ${MAX_FIXED_QUERY_LENGTH} 字符）`)
+  }
   const pathOnly = Boolean(opts.pathOnly)
   const ignoreCase = Boolean(opts.ignoreCase)
   const engine = opts.engine ?? 'auto'
 
   if (pathOnly || engine === 'js') {
+    if (opts.signal?.aborted) throw new SearchAbortedError()
     return searchWithJs(ctx, {
       query: opts.query,
       regex,
@@ -464,6 +541,7 @@ export async function searchNotes(ctx: VaultCtx, opts: SearchOptions): Promise<S
   }
 
   if (engine === 'auto' && !opts.rgBin && rgAvailable === false) {
+    if (opts.signal?.aborted) throw new SearchAbortedError()
     return searchWithJs(ctx, {
       query: opts.query,
       regex,
@@ -483,9 +561,12 @@ export async function searchNotes(ctx: VaultCtx, opts: SearchOptions): Promise<S
       contextLines,
       limit,
       rgBin: opts.rgBin,
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
     })
   } catch (err) {
     if (err instanceof RgUnavailableError && engine === 'auto') {
+      if (opts.signal?.aborted) throw new SearchAbortedError()
       return searchWithJs(ctx, {
         query: opts.query,
         regex,

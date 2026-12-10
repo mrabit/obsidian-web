@@ -2,8 +2,10 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { JSDOM } from 'jsdom'
 import React, { act } from 'react'
+import { App } from '../web/src/App.tsx'
 import { FrontmatterPanel } from '../web/src/components/NoteView.tsx'
 import { QuickSwitcher } from '../web/src/components/QuickSwitcher.tsx'
+import { Sidebar } from '../web/src/components/Sidebar.tsx'
 
 async function withJsdom(
   fn: (dom: JSDOM, createRoot: typeof import('react-dom/client').createRoot) => Promise<void>,
@@ -563,6 +565,364 @@ test('NoteView 渲染反向链接面板支持点击打开，且正文 #锚点 �
       assert.deepEqual(scrolledIds, ['section-one'])
     } finally {
       await act(async () => root.unmount())
+    }
+  })
+})
+
+test('Sidebar 折叠目录不渲染子 DOM，QuickSwitcher 关闭态不挂载 DOM', async () => {
+  await withJsdom(async (dom, createRoot) => {
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    const notes = [
+      { path: 'dir/hidden.md', bytes: 10, mtime: '2026-01-01T00:00:00Z' },
+      { path: 'root.md', bytes: 10, mtime: '2026-01-01T00:00:00Z' },
+    ]
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(
+            React.Fragment,
+            null,
+            React.createElement(Sidebar, {
+              collapsed: false,
+              activeTab: 'files',
+              searchFocusSeq: 0,
+              notes,
+              notesError: null,
+              tags: [],
+              tagsLoaded: true,
+              tagsError: null,
+              activeTag: null,
+              currentPath: null,
+              expandedFolders: new Set<string>(),
+              scrollActiveSeq: 0,
+              onGoHome: () => {},
+              onOpenQuickSwitcher: () => {},
+              onTabChange: () => {},
+              onSelectTag: () => {},
+              onRetryTags: () => {},
+              onRetryNotes: () => {},
+              onOpenTagNote: () => {},
+              onToggleFolder: () => {},
+              onExpandAll: () => {},
+              onCollapseAll: () => {},
+              onOpenNote: () => {},
+            }),
+            React.createElement(QuickSwitcher, {
+              open: false,
+              notes,
+              onClose: () => {},
+              onSelect: () => {},
+            }),
+          ),
+        )
+      })
+      assert.equal(container.querySelector('[data-open-note="dir/hidden.md"]'), null)
+      assert.ok(container.querySelector('[data-open-note="root.md"]'))
+      assert.equal(container.querySelector('#quick-modal'), null, 'QuickSwitcher 关闭态不挂载 DOM')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+})
+
+test('App 首屏首页不拉取 /api/graph，切到图谱视图时按需拉取且深链笔记与列表并行请求', async () => {
+  await withJsdom(async (dom, createRoot) => {
+    dom.window.HTMLCanvasElement.prototype.getContext = (() =>
+      null) as unknown as typeof dom.window.HTMLCanvasElement.prototype.getContext
+    const prevLocation = globalThis.location
+    const prevHistory = globalThis.history
+    const prevLocalStorage = globalThis.localStorage
+    const prevSessionStorage = globalThis.sessionStorage
+    const prevFetch = globalThis.fetch
+    const prevEventSource = globalThis.EventSource
+
+    const requestedUrls: string[] = []
+    class StubEventSource {
+      onerror: (() => void) | null = null
+      addEventListener() {}
+      close() {}
+    }
+
+    Object.assign(globalThis, {
+      location: dom.window.location,
+      history: dom.window.history,
+      localStorage: dom.window.localStorage,
+      sessionStorage: dom.window.sessionStorage,
+      EventSource: StubEventSource,
+      fetch: async (input: string | URL | Request) => {
+        const url = String(input)
+        requestedUrls.push(url)
+        if (url === '/api/notes') {
+          return new Response(
+            JSON.stringify({
+              notes: [{ path: 'a.md', bytes: 12, mtime: '2026-01-01T00:00:00Z' }],
+            }),
+            { status: 200 },
+          )
+        }
+        if (url === '/api/tags') {
+          return new Response(JSON.stringify({ tags: [] }), { status: 200 })
+        }
+        if (url === '/api/graph') {
+          return new Response(
+            JSON.stringify({
+              nodes: [{ id: 'a.md', label: 'a', kind: 'note', group: '', degree: 0 }],
+              edges: [],
+            }),
+            { status: 200, headers: { etag: '"g1"' } },
+          )
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      },
+    })
+
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(React.createElement(App))
+      })
+      assert.ok(requestedUrls.includes('/api/notes'))
+      assert.ok(requestedUrls.includes('/api/tags'))
+      assert.equal(
+        requestedUrls.includes('/api/graph'),
+        false,
+        '首页无图谱渲染时不应预先拉取 /api/graph',
+      )
+
+      // 点击顶栏图谱按钮后，按需拉取 /api/graph
+      const graphBtn = container.querySelector<HTMLButtonElement>('#btn-graph')!
+      await act(async () => {
+        graphBtn.click()
+      })
+      assert.equal(requestedUrls.includes('/api/graph'), true, '切到全局图谱视图应立即按需拉取')
+    } finally {
+      await act(async () => root.unmount())
+      Object.assign(globalThis, {
+        location: prevLocation,
+        history: prevHistory,
+        localStorage: prevLocalStorage,
+        sessionStorage: prevSessionStorage,
+        fetch: prevFetch,
+        EventSource: prevEventSource,
+      })
+    }
+  })
+})
+
+test('App 隐藏图谱期间收到 SSE change 会作废在途旧 /api/graph，切回图谱必定重拉最新数据', async () => {
+  await withJsdom(async (dom, createRoot) => {
+    dom.window.HTMLCanvasElement.prototype.getContext = (() =>
+      null) as unknown as typeof dom.window.HTMLCanvasElement.prototype.getContext
+    const prevLocation = globalThis.location
+    const prevHistory = globalThis.history
+    const prevLocalStorage = globalThis.localStorage
+    const prevSessionStorage = globalThis.sessionStorage
+    const prevFetch = globalThis.fetch
+    const prevEventSource = globalThis.EventSource
+
+    let graphFetches = 0
+    let resolveFirstGraph: ((res: Response) => void) | null = null
+    let firstGraphAborted = false
+    const sseListeners = new Map<string, Array<(ev: { data?: string }) => void>>()
+
+    class FakeES {
+      onerror: (() => void) | null = null
+      addEventListener(type: string, fn: (ev: { data?: string }) => void) {
+        const arr = sseListeners.get(type) ?? []
+        arr.push(fn)
+        sseListeners.set(type, arr)
+      }
+      close() {}
+    }
+
+    Object.assign(globalThis, {
+      location: dom.window.location,
+      history: dom.window.history,
+      localStorage: dom.window.localStorage,
+      sessionStorage: dom.window.sessionStorage,
+      EventSource: FakeES,
+      fetch: (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/notes') {
+          return Promise.resolve(new Response(JSON.stringify({ notes: [] }), { status: 200 }))
+        }
+        if (url === '/api/tags') {
+          return Promise.resolve(new Response(JSON.stringify({ tags: [] }), { status: 200 }))
+        }
+        if (url === '/api/graph') {
+          graphFetches += 1
+          if (graphFetches === 1) {
+            init?.signal?.addEventListener('abort', () => {
+              firstGraphAborted = true
+            })
+            return new Promise<Response>((resolve) => {
+              resolveFirstGraph = resolve
+            })
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                nodes: [{ id: 'fresh.md', label: 'fresh', kind: 'note', group: '', degree: 0 }],
+                edges: [],
+              }),
+              { status: 200, headers: { etag: '"g2"' } },
+            ),
+          )
+        }
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }))
+      },
+    })
+
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(React.createElement(App))
+      })
+      const graphBtn = container.querySelector<HTMLButtonElement>('#btn-graph')!
+      // 1. 打开图谱发起第 1 次 /api/graph（挂起在途）
+      await act(async () => {
+        graphBtn.click()
+      })
+      assert.equal(graphFetches, 1)
+
+      // 2. 切回首页隐藏图谱
+      await act(async () => {
+        graphBtn.click()
+      })
+
+      // 3. 隐藏期间收到 SSE change：应标脏并作废在途的第 1 次图谱请求
+      await act(async () => {
+        for (const fn of sseListeners.get('change') ?? []) {
+          fn({ data: JSON.stringify({ paths: ['fresh.md'], structural: true, ts: Date.now() }) })
+        }
+      })
+      assert.equal(firstGraphAborted, true, '标脏时必须中止在途的旧图谱请求')
+
+      // 4. 即使第 1 次请求仍返回旧数据，也不能清掉脏标记
+      await act(async () => {
+        resolveFirstGraph?.(
+          new Response(JSON.stringify({ nodes: [], edges: [] }), {
+            status: 200,
+            headers: { etag: '"g1"' },
+          }),
+        )
+      })
+
+      // 5. 再次切回图谱：必须发起第 2 次请求拿最新图谱
+      await act(async () => {
+        graphBtn.click()
+      })
+      assert.equal(graphFetches, 2, '再次打开图谱必须重新拉取最新数据')
+    } finally {
+      await act(async () => root.unmount())
+      Object.assign(globalThis, {
+        location: prevLocation,
+        history: prevHistory,
+        localStorage: prevLocalStorage,
+        sessionStorage: prevSessionStorage,
+        fetch: prevFetch,
+        EventSource: prevEventSource,
+      })
+    }
+  })
+})
+
+test('App 图谱可见期间后台刷新瞬时失败后保持脏标记，隐藏再重开自动重试', async () => {
+  await withJsdom(async (dom, createRoot) => {
+    dom.window.HTMLCanvasElement.prototype.getContext = (() =>
+      null) as unknown as typeof dom.window.HTMLCanvasElement.prototype.getContext
+    const prevLocation = globalThis.location
+    const prevHistory = globalThis.history
+    const prevLocalStorage = globalThis.localStorage
+    const prevSessionStorage = globalThis.sessionStorage
+    const prevFetch = globalThis.fetch
+    const prevEventSource = globalThis.EventSource
+
+    let graphFetches = 0
+    const sseListeners = new Map<string, Array<(ev: { data?: string }) => void>>()
+
+    class FakeES {
+      onerror: (() => void) | null = null
+      addEventListener(type: string, fn: (ev: { data?: string }) => void) {
+        const arr = sseListeners.get(type) ?? []
+        arr.push(fn)
+        sseListeners.set(type, arr)
+      }
+      close() {}
+    }
+
+    Object.assign(globalThis, {
+      location: dom.window.location,
+      history: dom.window.history,
+      localStorage: dom.window.localStorage,
+      sessionStorage: dom.window.sessionStorage,
+      EventSource: FakeES,
+      fetch: (input: string | URL | Request) => {
+        const url = String(input)
+        if (url === '/api/notes') {
+          return Promise.resolve(new Response(JSON.stringify({ notes: [] }), { status: 200 }))
+        }
+        if (url === '/api/tags') {
+          return Promise.resolve(new Response(JSON.stringify({ tags: [] }), { status: 200 }))
+        }
+        if (url === '/api/graph') {
+          graphFetches += 1
+          if (graphFetches === 2) {
+            return Promise.resolve(new Response('server error', { status: 500 }))
+          }
+          return Promise.resolve(
+            new Response(JSON.stringify({ nodes: [], edges: [] }), {
+              status: 200,
+              headers: { etag: `"g${graphFetches}"` },
+            }),
+          )
+        }
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }))
+      },
+    })
+
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(React.createElement(App))
+      })
+      const graphBtn = container.querySelector<HTMLButtonElement>('#btn-graph')!
+      // 1. 首次打开图谱成功（graphFetches = 1）
+      await act(async () => {
+        graphBtn.click()
+      })
+      assert.equal(graphFetches, 1)
+
+      // 2. 图谱可见时收到 SSE change，第 2 次后台刷新返回 500 失败
+      await act(async () => {
+        for (const fn of sseListeners.get('change') ?? []) {
+          fn({ data: JSON.stringify({ paths: ['a.md'], structural: false, ts: Date.now() }) })
+        }
+      })
+      assert.equal(graphFetches, 2)
+
+      // 3. 隐藏图谱再重新打开：因第 2 次失败保留了脏标记，应立刻自动重试（graphFetches = 3）
+      await act(async () => {
+        graphBtn.click()
+      })
+      await act(async () => {
+        graphBtn.click()
+      })
+      assert.equal(graphFetches, 3, '后台刷新失败后重开图谱必须自动重试')
+    } finally {
+      await act(async () => root.unmount())
+      Object.assign(globalThis, {
+        location: prevLocation,
+        history: prevHistory,
+        localStorage: prevLocalStorage,
+        sessionStorage: prevSessionStorage,
+        fetch: prevFetch,
+        EventSource: prevEventSource,
+      })
     }
   })
 })

@@ -240,27 +240,41 @@ export function buildTagUrl(
   return `${query ? `/?${query}` : '/'}${hash}`
 }
 
-export async function fetchNotes(): Promise<NoteListItem[]> {
-  const res = await fetch('/api/notes', { cache: 'no-store' })
+export function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof Error && err.name === 'AbortError') ||
+    (typeof DOMException !== 'undefined' &&
+      err instanceof DOMException &&
+      err.name === 'AbortError')
+  )
+}
+
+export async function fetchNotes(signal?: AbortSignal): Promise<NoteListItem[]> {
+  const res = await fetch('/api/notes', { cache: 'no-store', signal })
   if (!res.ok) throw new Error(`加载笔记列表失败 (${res.status})`)
   const data = (await res.json()) as { notes: NoteListItem[] }
   return data.notes
 }
 
-export async function fetchNote(path: string, etag?: string): Promise<FetchNoteResult> {
+export async function fetchNote(
+  path: string,
+  etag?: string,
+  signal?: AbortSignal,
+): Promise<FetchNoteResult> {
   const headers: Record<string, string> = {}
   if (etag) headers['If-None-Match'] = `"${etag}"`
   const res = await fetch(`/api/note?path=${encodeURIComponent(path)}`, {
     headers,
     cache: 'no-store',
+    signal,
   })
   if (res.status === 304) return { status: 'not-modified' }
   if (res.status === 404) return { status: 'not-found' }
   if (!res.ok) {
     let msg = `读取笔记失败 (${res.status})`
     try {
-      const err = (await res.json()) as { error?: string }
-      if (err.error) msg = err.error
+      const err = (await res.json()) as { error?: unknown }
+      if (typeof err.error === 'string' && err.error) msg = err.error
     } catch {
       // ignore non-json error
     }
@@ -270,24 +284,27 @@ export async function fetchNote(path: string, etag?: string): Promise<FetchNoteR
   return { status: 'ok', note }
 }
 
-export async function fetchTags(): Promise<TagEntryItem[]> {
-  const res = await fetch('/api/tags', { cache: 'no-store' })
+export async function fetchTags(signal?: AbortSignal): Promise<TagEntryItem[]> {
+  const res = await fetch('/api/tags', { cache: 'no-store', signal })
   if (!res.ok) throw new Error(`加载标签失败 (${res.status})`)
   const data = (await res.json()) as { tags: TagEntryItem[] }
   return data.tags
 }
 
-export async function fetchBacklinks(path: string): Promise<BacklinkItem[]> {
-  const res = await fetch(`/api/backlinks?path=${encodeURIComponent(path)}`, { cache: 'no-store' })
+export async function fetchBacklinks(path: string, signal?: AbortSignal): Promise<BacklinkItem[]> {
+  const res = await fetch(`/api/backlinks?path=${encodeURIComponent(path)}`, {
+    cache: 'no-store',
+    signal,
+  })
   if (!res.ok) throw new Error(`加载反向链接失败 (${res.status})`)
   const data = (await res.json()) as { backlinks: BacklinkItem[] }
   return data.backlinks
 }
 
-export async function fetchGraph(etag?: string): Promise<FetchGraphResult> {
+export async function fetchGraph(etag?: string, signal?: AbortSignal): Promise<FetchGraphResult> {
   const headers: Record<string, string> = {}
   if (etag) headers['If-None-Match'] = `"${etag}"`
-  const res = await fetch('/api/graph', { headers, cache: 'no-store' })
+  const res = await fetch('/api/graph', { headers, cache: 'no-store', signal })
   if (res.status === 304) return { status: 'not-modified' }
   if (!res.ok) throw new Error(`加载关系图谱失败 (${res.status})`)
   const graph = (await res.json()) as VaultGraphPayload
@@ -301,6 +318,7 @@ export async function searchVault(opts: {
   mode: 'content' | 'path'
   ignoreCase: boolean
   limit?: number
+  signal?: AbortSignal
 }): Promise<SearchHitItem[]> {
   const params = new URLSearchParams({
     q: opts.query,
@@ -308,7 +326,10 @@ export async function searchVault(opts: {
     ignoreCase: opts.ignoreCase ? '1' : '0',
     limit: String(opts.limit ?? 100),
   })
-  const res = await fetch(`/api/search?${params.toString()}`, { cache: 'no-store' })
+  const res = await fetch(`/api/search?${params.toString()}`, {
+    cache: 'no-store',
+    signal: opts.signal,
+  })
   if (!res.ok) throw new Error(`搜索失败 (${res.status})`)
   const data = (await res.json()) as { hits: SearchHitItem[] }
   return data.hits

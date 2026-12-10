@@ -1,7 +1,10 @@
 {
   "name": "obsidian-web",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "description": "Obsidian vault MCP server with built-in read-only Web previewer, real-time sync, write guards, and snapshots",
   "main": "dist/index.js",
   "scripts": {
@@ -33,7 +36,6 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/dompurify": "^3.0.5",
     "@types/jsdom": "^30.0.0",
     "@types/node": "^25.9.1",
     "@types/react": "^19.3.3",

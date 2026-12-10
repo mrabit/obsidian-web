@@ -75,6 +75,8 @@ export interface RenderedHeading {
 
 export interface RenderNoteOptions {
   notePaths: string[]
+  /** 可选预建路径索引：调用方用 useMemo 缓存后传入，避免每次切笔记重排全库路径 */
+  noteIndex?: NotePathIndex
   currentPath?: string
   sanitize?: (html: string) => string
 }
@@ -105,6 +107,7 @@ const KNOWN_CALLOUT_TYPES = new Set([
 ])
 
 export const SANITIZE_CONFIG = {
+  FORBID_TAGS: ['form', 'textarea', 'select', 'option', 'fieldset', 'legend'],
   ADD_ATTR: [
     'target',
     'rel',
@@ -117,6 +120,50 @@ export const SANITIZE_CONFIG = {
     'data-lang',
     'data-tag',
   ],
+}
+
+const UNSAFE_IMG_SCHEME_RE = /^(?:data|javascript|vbscript|file):/i
+
+type PurifyLike = {
+  isSupported?: boolean
+  sanitize: (html: string, config?: typeof SANITIZE_CONFIG) => string
+  addHook: (name: 'afterSanitizeAttributes', cb: (node: Element) => void) => void
+}
+
+/**
+ * 为指定 DOMPurify 实例安装安全加固钩子，补齐原始 HTML 的安全边界：
+ * - 所有 target="_blank" 链接强制带 rel="noopener noreferrer"，避免泄露私有笔记路径 Referer；
+ * - 拦截原始 HTML `<img src="data:...">` 等非网页协议；
+ * - 仅允许 GFM 任务列表的只读 `<input type="checkbox" disabled>`，移除其他表单输入控件。
+ */
+export function createHtmlSanitizer(purify: PurifyLike): (html: string) => string {
+  purify.addHook('afterSanitizeAttributes', (node) => {
+    const tag = node.tagName
+    if (tag === 'A' && node.getAttribute('target')?.toLowerCase() === '_blank') {
+      node.setAttribute('rel', 'noopener noreferrer')
+    } else if (tag === 'IMG') {
+      const src = node.getAttribute('src')?.trim() ?? ''
+      if (src && UNSAFE_IMG_SCHEME_RE.test(src)) {
+        node.removeAttribute('src')
+      }
+    } else if (tag === 'INPUT') {
+      if (node.getAttribute('type')?.toLowerCase() !== 'checkbox') {
+        node.remove()
+      } else {
+        node.setAttribute('disabled', '')
+      }
+    }
+  })
+  return (html: string) => purify.sanitize(html, SANITIZE_CONFIG)
+}
+
+let defaultSanitizerFn: ((html: string) => string) | null = null
+
+function defaultSanitize(html: string): string {
+  if (!defaultSanitizerFn) {
+    defaultSanitizerFn = createHtmlSanitizer(DOMPurify as unknown as PurifyLike)
+  }
+  return defaultSanitizerFn(html)
 }
 
 function escapeHtml(input: string): string {
@@ -273,10 +320,6 @@ function renderCalloutBlockquote(innerHtml: string): string | null {
   )
 }
 
-function defaultSanitize(html: string): string {
-  return DOMPurify.sanitize(html, SANITIZE_CONFIG)
-}
-
 /**
  * 将 Markdown 渲染为安全 HTML 与对应标题大纲：
  * - 剥离 frontmatter；
@@ -288,7 +331,7 @@ export function renderMarkdown(markdown: string, opts: RenderNoteOptions): Rende
   const body = stripFrontmatter(markdown)
   const headings: RenderedHeading[] = []
   const usedSlugs = new Map<string, number>()
-  const noteIndex = createNotePathIndex(opts.notePaths)
+  const noteIndex = opts.noteIndex ?? createNotePathIndex(opts.notePaths)
 
   const renderer: RendererObject = {
     heading({ tokens, depth }) {

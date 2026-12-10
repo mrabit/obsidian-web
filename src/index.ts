@@ -41,9 +41,21 @@ console.log(
 )
 console.log(`[obsidian-web] web preview on http://${host}:${portOf(server)}/`)
 
+let shuttingDown = false
+const SHUTDOWN_TIMEOUT_MS = 8000
+
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
-    server.close(() => process.exit(0))
-    server.closeIdleConnections()
+    if (shuttingDown) return
+    shuttingDown = true
+    const forceTimer = setTimeout(() => {
+      server.closeAllConnections()
+      process.exit(1)
+    }, SHUTDOWN_TIMEOUT_MS)
+    forceTimer.unref()
+    server.close(() => {
+      clearTimeout(forceTimer)
+      process.exit(0)
+    })
   })
 }

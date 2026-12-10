@@ -123,6 +123,16 @@ export class SnapshotStore {
   restore(id: string): string {
     const rec = this.record(id)
     const dest = resolveNote(this.vaultRoot, rec.path)
+    // 目标路径若已被外部换成目录或非常规文件，提前以相对路径报错，避免 renameSync 抛出含宿主机绝对路径的 EISDIR
+    let destStat: Stats | null = null
+    try {
+      destStat = lstatSync(dest)
+    } catch {
+      // 目标尚不存在，允许直接还原
+    }
+    if (destStat && (destStat.isSymbolicLink() || !destStat.isFile())) {
+      throw new Error(`还原目标不是普通文件: ${rec.path}`)
+    }
     this.save(dest, rec.path)
     mkdirSync(dirname(dest), { recursive: true })
     // 原子还原：先拷到临时文件再 rename，失败时笔记不受影响；copyFileSync 保留权限位

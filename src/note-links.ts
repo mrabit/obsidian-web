@@ -1,4 +1,5 @@
-import type { Token, Tokens } from 'marked'
+import type { Token } from 'marked'
+import { walkMarkedTokens } from './tag-syntax.ts'
 
 /**
  * 站内链接解析：前端渲染（markdown 相对链接 / 图片 / 嵌入）与后端反链索引共用同一份，
@@ -79,7 +80,11 @@ export function createNotePathIndex(notePaths: readonly string[]): NotePathIndex
 
 /** 按 Obsidian 规则解析双链目标：先精确完整路径，再大小写不敏感文件名匹配 */
 export function resolveWikiTarget(rawTarget: string, notePaths: NotePathCollection): string | null {
-  const cleaned = rawTarget.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+  const cleaned = rawTarget
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/^\/+/, '')
   if (!cleaned) return null
   const withMd = cleaned.toLowerCase().endsWith('.md') ? cleaned : `${cleaned}.md`
   const withMdLower = withMd.toLowerCase()
@@ -236,10 +241,9 @@ export function collectRawLinks(
   tokens: Token[],
   out: Map<string, RawNoteLink> = new Map(),
 ): Map<string, RawNoteLink> {
-  for (const token of tokens) {
-    const generic = token as Tokens.Generic
+  walkMarkedTokens(tokens, (generic) => {
     // 图片 alt 文本在前端只作为纯文本属性输出，不递归其子 token，避免 `![see [[target]]](a.png)` 误计反链
-    if (generic.type === 'image') continue
+    if (generic.type === 'image') return false
     if (generic.type === 'wikilink') {
       pushLink(out, 'wikilink', String(generic.target ?? ''))
     } else if (generic.type === 'wikiembed') {
@@ -247,24 +251,6 @@ export function collectRawLinks(
     } else if (generic.type === 'link' && typeof generic.href === 'string') {
       pushLink(out, 'md-link', generic.href)
     }
-    if (Array.isArray(generic.tokens)) collectRawLinks(generic.tokens as Token[], out)
-    if (Array.isArray(generic.items)) {
-      for (const item of generic.items as Tokens.Generic[]) {
-        if (Array.isArray(item.tokens)) collectRawLinks(item.tokens as Token[], out)
-      }
-    }
-    if (Array.isArray(generic.header)) {
-      for (const cell of generic.header as Tokens.Generic[]) {
-        if (Array.isArray(cell.tokens)) collectRawLinks(cell.tokens as Token[], out)
-      }
-    }
-    if (Array.isArray(generic.rows)) {
-      for (const row of generic.rows as Tokens.Generic[][]) {
-        for (const cell of row) {
-          if (Array.isArray(cell.tokens)) collectRawLinks(cell.tokens as Token[], out)
-        }
-      }
-    }
-  }
+  })
   return out
 }

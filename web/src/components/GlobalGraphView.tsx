@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react'
 import type { VaultGraphPayload } from '../api.ts'
 import {
   collectGraphGroups,
@@ -48,6 +48,7 @@ export function GlobalGraphView({
   onOpenTag,
 }: GlobalGraphViewProps) {
   const [searchQuery, setSearchQuery] = useState('')
+  const deferredQuery = useDeferredValue(searchQuery)
   const [showOrphans, setShowOrphans] = useState(true)
   const [showTags, setShowTags] = useState(() => loadShowTagsPref())
   const [showUnresolved, setShowUnresolved] = useState(true)
@@ -72,9 +73,9 @@ export function GlobalGraphView({
       showOrphans,
       showTags,
       showUnresolved,
-      searchQuery,
+      searchQuery: deferredQuery,
     })
-  }, [graph, showOrphans, showTags, showUnresolved, searchQuery])
+  }, [graph, showOrphans, showTags, showUnresolved, deferredQuery])
 
   const visibleGroups = useMemo(() => {
     const present = new Set<string>()
@@ -89,11 +90,14 @@ export function GlobalGraphView({
   const effectivePinned = pinnedGroup && visibleGroups.includes(pinnedGroup) ? pinnedGroup : null
   const highlightGroup = effectiveHovered ?? effectivePinned
 
-  // 打开设置面板时支持 Escape 快捷收起
+  // 打开设置面板时支持 Escape 快捷收起（不误关闭同时打开的其他弹窗）
   useEffect(() => {
     if (!settingsOpen) return
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setSettingsOpen(false)
+      if (ev.key === 'Escape' && !ev.defaultPrevented) {
+        ev.preventDefault()
+        setSettingsOpen(false)
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -143,8 +147,23 @@ export function GlobalGraphView({
 
   return (
     <section id="global-graph-view" className="graph-stage" aria-label="全局关系图谱">
+      {/* 始终保留 GraphCanvas 挂载，避免搜索中途瞬时 0 命中销毁模拟器并丢失平移/缩放视角 */}
+      <GraphCanvas
+        graph={filtered}
+        allGroups={allGroups}
+        theme={theme}
+        variant="global"
+        activeNodeId={activeNotePath}
+        highlightGroup={highlightGroup}
+        showArrows={showArrows}
+        forces={forces}
+        fitSeq={fitSeq}
+        relayoutSeq={relayoutSeq}
+        onSelectNode={handleSelectNode}
+        ariaLabel="全局关系图谱画布"
+      />
       {filtered.nodes.length === 0 ? (
-        <div className="graph-stage-empty">
+        <div className="graph-stage-empty graph-stage-empty-overlay">
           <p className="muted-meta">
             {graph.nodes.length === 0 ? '当前 Vault 暂无笔记。' : '没有符合当前筛选条件的节点。'}
           </p>
@@ -162,22 +181,7 @@ export function GlobalGraphView({
             </button>
           ) : null}
         </div>
-      ) : (
-        <GraphCanvas
-          graph={filtered}
-          allGroups={allGroups}
-          theme={theme}
-          variant="global"
-          activeNodeId={activeNotePath}
-          highlightGroup={highlightGroup}
-          showArrows={showArrows}
-          forces={forces}
-          fitSeq={fitSeq}
-          relayoutSeq={relayoutSeq}
-          onSelectNode={handleSelectNode}
-          ariaLabel="全局关系图谱画布"
-        />
-      )}
+      ) : null}
 
       {/* 左上浮层：搜索与实时统计 */}
       <div className="graph-hud-left">

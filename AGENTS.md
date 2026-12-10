@@ -14,12 +14,13 @@ npm run test:e2e              # 构建 dist/（含前端 dist/web/）后拉起�
 npm run typecheck             # tsc --noEmit && tsc -p tsconfig.build.json --noEmit && tsc -p tsconfig.web.json --noEmit
 npm run build                 # 服务端 tsc 产物到 dist/ + 前端 Vite 打包到 dist/web/
 npm run build:web             # 仅通过 Vite 打包前端到 dist/web/
-npm run dev                   # tsx watch，默认读 VAULT_PATH
+npm start                     # 启动编译产物 dist/index.js（需设 VAULT_PATH 与 SNAPSHOT_DIR）
+npm run dev                   # tsx watch（本地运行需设 VAULT_PATH 与可写的 SNAPSHOT_DIR）
 npm run dev:web               # Vite 前端开发服（带 HMR，代理 /api /mcp /healthz 到 :3000）
-npx eslint . && npx prettier --check .
+npm run lint && npm run format:check
 
 # Docker（会重启正在运行的容器，需先经用户同意）
-docker compose up -d --build  # 监听 ${HOST_PORT:-3000}，mount 见 docker-compose.yml
+docker compose up -d --build  # 默认绑定 ${HOST_BIND:-127.0.0.1}:${HOST_PORT:-3000}，mount 见 docker-compose.yml
 ```
 
 ## 架构
@@ -32,11 +33,12 @@ src/atomic.ts   原子写入：同目录隐藏临时文件 + rename，失败不�
 src/audit.ts    MCP 审计日志：stdout 单行 NDJSON + 按北京时间落盘 SNAPSHOT_DIR/audit/YYYY-MM-DD.jsonl，白名单脱敏摘要与跨天自动清理
 src/snapshot.ts 写入前快照 + 回收站（都在 vault 之外）；preview() 只读预览快照内容
 src/search.ts   搜索模块：优先异步 ripgrep，无 rg 时自动回退纯 JS（含 ReDoS 防护）
-src/tags.ts     标签索引：合并 frontmatter tags/tag 与正文 #tag，按文件内容哈希 + 元数据增量缓存（同步 IO），父标签按 Obsidian 语义展开子标签
-src/tag-syntax.ts  标签词法（前后端共用）：marked inline extension、边界规则、token 树遍历、`[[双链]]` 与 `![[嵌入]]` 词法；单一实现避免双 parser 漂移
+src/note-index.ts  共享增量元数据索引：单次扫盘 + 变动文件单次读盘/哈希/marked.lexer()，按 revision 缓存标签、反链与图谱派生视图
+src/tags.ts        标签索引：复用 note-index.ts 的 revision 缓存，合并 frontmatter tags/tag 与正文 #tag，父标签按 Obsidian 语义展开子标签
+src/tag-syntax.ts  标签词法（前后端共用）：marked inline extension、边界规则、公共 token 树遍历、`[[双链]]` 与 `![[嵌入]]` 词法；单一实现避免双 parser 漂移
 src/note-links.ts  站内链接解析（前后端共用）：双链/嵌入目标解析、markdown 相对链接按笔记目录解析、token 树原始链接收集
-src/backlinks.ts   反链索引：与 tags.ts 同一套按文件增量缓存，wikilink / embed / md-link 三种来源
-src/graph.ts       关系图谱构建：复用 backlinks.ts 与 tags.ts 增量缓存汇总全库笔记、悬空双链与标签节点及有向边
+src/backlinks.ts   反链索引：复用 note-index.ts 的 revision 反向邻接表缓存（O(1) 查询），wikilink / embed / md-link 三种来源
+src/graph.ts       关系图谱构建：复用 note-index.ts 与序列化 ETag 缓存汇总全库笔记、悬空双链与标签节点及有向边
 src/vault.ts    纯函数式 vault 操作，所有守卫、YAML AST frontmatter 读写与可选 onChange 通知钩子
 src/trash.ts    回收站列举与还原（还原触发 onChange）
 src/events.ts   进程内 Vault 变更广播中心（VaultChangeHub）：MCP 即时推送 + 有 SSE 连接时按需轮询兜底 + 25s ping 心跳
@@ -85,13 +87,13 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 | 环境变量               | 默认值       | 说明                                                                                                |
 | ---------------------- | ------------ | --------------------------------------------------------------------------------------------------- |
 | `VAULT_PATH`           | `/vault`     | vault 根目录，不存在则启动失败                                                                      |
-| `SNAPSHOT_DIR`         | `/snapshots` | 快照与回收站目录，**必须在 vault 之外**                                                             |
+| `SNAPSHOT_DIR`         | `/snapshots` | 快照、回收站与审计日志目录，**必须在 vault 之外**                                                   |
 | `PORT`                 | `3000`       | 监听端口                                                                                            |
 | `HOST`                 | `0.0.0.0`    | 监听地址                                                                                            |
 | `AUTH_TOKEN`           | 无           | 设置后 `/mcp` 必须带 `Authorization: Bearer <token>`；不设则**完全不校验身份**                      |
 | `AUDIT_RETENTION_DAYS` | `30`         | MCP 审计日志保留天数（`0–3650`），落盘于 `SNAPSHOT_DIR/audit/YYYY-MM-DD.jsonl`；`0` 表示仅写 stdout |
 
-`VAULT_PATH` 与 `SNAPSHOT_DIR` 在 `docker-compose.yml` 和 Dockerfile 的 `ENV` 中均有给定；`PORT` 仅在 Dockerfile 的 `ENV` 中设为 `3000`（compose 通过 `ports` 映射宿主机 `${HOST_PORT:-3000}` 到容器 `:3000`）；`HOST` 两处都没设，走 `src/config.ts` 里的默认值 `0.0.0.0`，要改得往 compose 里加 `environment`。**`.env` 只影响 compose 变量插值**：`AUTH_TOKEN`、`HOST_PORT`（宿主机映射端口，默认 `3000`）、`VAULT_HOST_PATH`（宿主 vault 路径，默认 `./vault`）和 `AUDIT_RETENTION_DAYS`（留空默认 30，见 `.env.example`）。要改容器内的 vault 路径或进程监听配置，改 compose 文件。
+`VAULT_PATH` 与 `SNAPSHOT_DIR` 在 `docker-compose.yml` 和 Dockerfile 的 `ENV` 中均有给定；`PORT` 仅在 Dockerfile 的 `ENV` 中设为 `3000`（compose 通过 `ports` 映射宿主机 `${HOST_BIND:-127.0.0.1}:${HOST_PORT:-3000}` 到容器 `:3000`）；`HOST` 两处都没设，走 `src/config.ts` 里的默认值 `0.0.0.0`，要改得往 compose 里加 `environment`。**`.env` 只影响 compose 变量插值**：`AUTH_TOKEN`、`HOST_BIND`（默认 `127.0.0.1`）、`HOST_PORT`（宿主机映射端口，默认 `3000`）、`VAULT_HOST_PATH`（宿主 vault 路径，默认 `./vault`）和 `AUDIT_RETENTION_DAYS`（留空默认 30，见 `.env.example`）。要改容器内的 vault 路径或进程监听配置，改 compose 文件。
 
 ## 工具清单
 
@@ -175,7 +177,7 @@ Dockerfile 的 HEALTHCHECK 打这个接口，`docker ps` 的 `(healthy)` 来自�
 ## 已知约束
 
 - **标签索引是同步全库扫描**：`buildTagIndex` 在有缓存时只读文件元数据，但任一笔记内容变化会让该篇重新 `readFileSync` + `marked.lexer()`，且目录遍历本身是同步的。vault 规模在数千篇内可接受；再大要考虑改成异步 IO + 并发上限（当前是有意取舍，不是遗漏）。
-- **标签与反链索引缓存按 vault 路径累积**：`src/tags.ts` 与 `src/backlinks.ts` 各自的 `noteCache` 以 `ctx.root` 为键，单 vault 生产部署无影响；多 workspace 的测试进程里会留残留条目，测试分别用 `resetTagIndexCache()` 与 `resetBacklinkCache()` 清理。
+- **进程内按 vault 路径累积的索引与附件缓存**：`src/note-index.ts`（`tags.ts`/`backlinks.ts`/`graph.ts` 共用）与 `src/web.ts`（`assetNameCache` 与 `assetEtagCache`）以 `ctx.root` / 文件绝对路径为键，单 vault 生产部署无影响；多 workspace 的测试进程里会留残留条目，测试需分别用 `resetNoteIndexCache()`（或 `resetTagIndexCache()` / `resetBacklinkCache()`）与 `resetAssetNameCache()` 清理。
 
 - **tsconfig 必须显式写 `"types": ["node"]`**：`moduleResolution: bundler` 下 TS 6 不会自动发现 `@types/node`，漏掉会报一片 `TS2591 Cannot find name 'node:crypto'`。`tsconfig.build.json` 还需显式 `noEmit: false`，否则继承测试配置后构建不产生产物；根 `tsconfig.json` 需保留 `"jsx": "react-jsx"` 供 `tsx` 跑 React 组件单测，同时排除 `web/src/main.tsx` 避免将 Vite 环境类型泄露到服务端校验中。
 - 测试用 `node --import tsx --test`：`--experimental-strip-types` 不支持参数属性等 TS 语法。

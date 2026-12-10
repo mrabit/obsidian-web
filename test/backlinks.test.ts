@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
-import { findBacklinks } from '../src/backlinks.ts'
+import { afterEach, test } from 'node:test'
+import { findBacklinks, resetBacklinkCache } from '../src/backlinks.ts'
 import { createNotePathIndex, resolveNoteHref, resolveWikiTarget } from '../src/note-links.ts'
 import { makeSandbox } from './helpers.ts'
+
+afterEach(() => {
+  resetBacklinkCache()
+})
 
 test('反链索引覆盖双链、嵌入与站内 markdown 相对链接', () => {
   const sb = makeSandbox()
@@ -140,6 +144,19 @@ test('图片 alt、行内 HTML <code> 与外链嵌套中的双链/嵌入不误�
     )
     const links = findBacklinks({ root: sb.vault, snapshots: sb.snapshots }, 'target.md')
     assert.deepEqual(links, [{ path: 'target.md', kind: 'wikilink' }])
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('前导斜杠双链 [[/foo/bar]] 与图谱口径一致，能正常命中对应笔记', () => {
+  const sb = makeSandbox()
+  try {
+    sb.write('foo/bar.md', '# Bar\n')
+    sb.write('src.md', '引用 [[/foo/bar]] 与 [[//foo/bar.md]]\n')
+    assert.equal(resolveWikiTarget('/foo/bar', ['foo/bar.md']), 'foo/bar.md')
+    const links = findBacklinks({ root: sb.vault, snapshots: sb.snapshots }, 'foo/bar.md')
+    assert.deepEqual(links, [{ path: 'src.md', kind: 'wikilink' }])
   } finally {
     sb.cleanup()
   }

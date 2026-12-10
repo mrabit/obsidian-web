@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   computeFitView,
   DEFAULT_GLOBAL_FORCES,
@@ -183,11 +183,49 @@ export function GraphCanvas({
   const lastCenterIdRef = useRef<string | null>(centerNodeId)
   const prevForcesRef = useRef<ForceParams>(effectiveForces)
   const [cursorMode, setCursorMode] = useState<'default' | 'pointer' | 'grabbing'>('default')
-  const [hoveredTooltip, setHoveredTooltip] = useState<{
-    node: FilteredGraphNode
-    x: number
-    y: number
+  const [hoveredNode, setHoveredNode] = useState<FilteredGraphNode | null>(null)
+  const tooltipRef = useRef<HTMLDivElement | null>(null)
+  const tooltipPosRef = useRef({ x: 0, y: 0 })
+  const hoveredTooltipIdRef = useRef<string | null>(null)
+  // 点阵背景 Pattern 缓存（仅网格步长或主题色变化时重建小 tile）
+  const dotPatternRef = useRef<{
+    step: number
+    color: string
+    pattern: CanvasPattern | null
   } | null>(null)
+  // 字体测量宽度缓存：避免每帧对全部可见标签重复调用 ctx.measureText
+  const textWidthCacheRef = useRef<{ fontKey: string; map: Map<string, number> }>({
+    fontKey: '',
+    map: new Map(),
+  })
+
+  const applyTooltipPos = useCallback((sx: number, sy: number) => {
+    tooltipPosRef.current = { x: sx, y: sy }
+    const el = tooltipRef.current
+    if (!el) return
+    const width = sizeRef.current.width
+    const maxW = Math.min(220, Math.max(120, width - 24))
+    const left = Math.min(Math.max(12, sx + 12), Math.max(12, width - maxW - 12))
+    const top = Math.max(10, sy - 34)
+    el.style.maxWidth = `${maxW}px`
+    el.style.left = `${left}px`
+    el.style.top = `${top}px`
+  }, [])
+
+  useLayoutEffect(() => {
+    if (hoveredNode) {
+      applyTooltipPos(tooltipPosRef.current.x, tooltipPosRef.current.y)
+    }
+  }, [hoveredNode, applyTooltipPos])
+
+  const groupColorMap = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const g of allGroups) {
+      map.set(g, getGroupColor(g, allGroups, theme))
+    }
+    return map
+  }, [allGroups, theme])
+  const defaultNodeColor = useMemo(() => getGroupColor('', allGroups, theme), [allGroups, theme])
 
   // 最新回调与渲染配置存入 ref，避免事件监听与 RAF 循环因父组件重渲染频繁重建
   const onSelectNodeRef = useRef(onSelectNode)
@@ -197,6 +235,8 @@ export function GraphCanvas({
 
   const renderCfgRef = useRef({
     allGroups,
+    groupColorMap,
+    defaultNodeColor,
     theme,
     isLocal,
     activeNodeId,
@@ -206,6 +246,8 @@ export function GraphCanvas({
   })
   renderCfgRef.current = {
     allGroups,
+    groupColorMap,
+    defaultNodeColor,
     theme,
     isLocal,
     activeNodeId,
@@ -270,17 +312,35 @@ export function GraphCanvas({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, width, height)
 
-    // 1. 全局画布绘制随视图移动的微妙点阵背景
+    // 1. 全局画布绘制随视图移动的微妙点阵背景（复用离屏 CanvasPattern，1 次 fillRect 替代数千次循环）
     if (!cfg.isLocal) {
-      const step = Math.max(20, 32 * zoom)
+      const step = Math.round(Math.max(20, 32 * zoom))
       if (step >= 14) {
-        const offsetX = ((panX % step) + step) % step
-        const offsetY = ((panY % step) + step) % step
-        ctx.fillStyle = palette.dotGrid
-        for (let x = offsetX; x < width; x += step) {
-          for (let y = offsetY; y < height; y += step) {
-            ctx.fillRect(x, y, 1.3, 1.3)
+        let cached = dotPatternRef.current
+        if (!cached || cached.step !== step || cached.color !== palette.dotGrid) {
+          let pattern: CanvasPattern | null = null
+          if (typeof document !== 'undefined') {
+            const tile = document.createElement('canvas')
+            tile.width = step
+            tile.height = step
+            const tileCtx = tile.getContext('2d')
+            if (tileCtx) {
+              tileCtx.fillStyle = palette.dotGrid
+              tileCtx.fillRect(0, 0, 1.3, 1.3)
+              pattern = ctx.createPattern(tile, 'repeat')
+            }
           }
+          cached = { step, color: palette.dotGrid, pattern }
+          dotPatternRef.current = cached
+        }
+        if (cached.pattern) {
+          const offsetX = ((panX % step) + step) % step
+          const offsetY = ((panY % step) + step) % step
+          ctx.save()
+          ctx.translate(offsetX, offsetY)
+          ctx.fillStyle = cached.pattern
+          ctx.fillRect(-offsetX, -offsetY, width + step, height + step)
+          ctx.restore()
         }
       }
     }
@@ -299,8 +359,15 @@ export function GraphCanvas({
       return true
     }
 
-    // 2. 绘制连线
+    // 2. 绘制连线（按样式合批 stroke，把千次 draw call 压到最多 4 次）
     const invZoom = 1 / zoom
+    const edgeBuckets: {
+      dim: typeof sim.edges
+      normal: typeof sim.edges
+      tag: typeof sim.edges
+      active: typeof sim.edges
+    } = { dim: [], normal: [], tag: [], active: [] }
+
     for (const e of sim.edges) {
       const a = e.source
       const b = e.target
@@ -310,53 +377,86 @@ export function GraphCanvas({
         ((a.data.kind === 'note' && a.data.group === cfg.highlightGroup) ||
           (b.data.kind === 'note' && b.data.group === cfg.highlightGroup))
 
-      if (edgeHighlighted) {
-        ctx.strokeStyle = palette.edgeActive
-        ctx.lineWidth = Math.max(1.2, 1.8 * invZoom)
-      } else if (hasHoverFocus) {
-        ctx.strokeStyle = palette.edgeDim
-        ctx.lineWidth = Math.max(0.6, 0.9 * invZoom)
-      } else if (edgeGroupActive) {
-        ctx.strokeStyle = palette.edgeActive
-        ctx.lineWidth = Math.max(1, 1.35 * invZoom)
-      } else if (hasGroupFocus) {
-        ctx.strokeStyle = palette.edgeDim
-        ctx.lineWidth = Math.max(0.6, 0.85 * invZoom)
+      if (edgeHighlighted || edgeGroupActive) {
+        edgeBuckets.active.push(e)
+      } else if (hasHoverFocus || hasGroupFocus) {
+        edgeBuckets.dim.push(e)
+      } else if (e.kind === 'tag') {
+        edgeBuckets.tag.push(e)
       } else {
-        ctx.strokeStyle = e.kind === 'tag' ? palette.edgeTag : palette.edgeNormal
-        ctx.lineWidth = Math.max(0.75, (cfg.isLocal ? 1.15 : 1.0) * invZoom)
-      }
-
-      ctx.beginPath()
-      ctx.moveTo(a.x, a.y)
-      ctx.lineTo(b.x, b.y)
-      ctx.stroke()
-
-      // 可选方向箭头（悬停或显式开启箭头时绘制）
-      if (cfg.showArrows && (!hasHoverFocus || edgeHighlighted)) {
-        const dx = b.x - a.x
-        const dy = b.y - a.y
-        const dist = Math.hypot(dx, dy)
-        const arrowLen = Math.min(7, 6.5 * invZoom)
-        const stopOffset = b.radius + 2.5
-        if (dist > stopOffset + arrowLen + 2) {
-          const ux = dx / dist
-          const uy = dy / dist
-          const tipX = b.x - ux * stopOffset
-          const tipY = b.y - uy * stopOffset
-          const backX = tipX - ux * arrowLen
-          const backY = tipY - uy * arrowLen
-          const wing = arrowLen * 0.48
-          ctx.fillStyle = ctx.strokeStyle
-          ctx.beginPath()
-          ctx.moveTo(tipX, tipY)
-          ctx.lineTo(backX - uy * wing, backY + ux * wing)
-          ctx.lineTo(backX + uy * wing, backY - ux * wing)
-          ctx.closePath()
-          ctx.fill()
-        }
+        edgeBuckets.normal.push(e)
       }
     }
+
+    const strokeEdgeBatch = (
+      edges: typeof sim.edges,
+      strokeStyle: string,
+      lineWidth: number,
+      drawArrows: boolean,
+    ) => {
+      if (edges.length === 0) return
+      ctx.strokeStyle = strokeStyle
+      ctx.lineWidth = lineWidth
+      ctx.beginPath()
+      for (const e of edges) {
+        ctx.moveTo(e.source.x, e.source.y)
+        ctx.lineTo(e.target.x, e.target.y)
+      }
+      ctx.stroke()
+
+      if (drawArrows) {
+        const arrowLen = Math.min(7, 6.5 * invZoom)
+        const wing = arrowLen * 0.48
+        ctx.fillStyle = strokeStyle
+        ctx.beginPath()
+        for (const e of edges) {
+          const a = e.source
+          const b = e.target
+          const dx = b.x - a.x
+          const dy = b.y - a.y
+          const dist = Math.hypot(dx, dy)
+          const stopOffset = b.radius + 2.5
+          if (dist > stopOffset + arrowLen + 2) {
+            const ux = dx / dist
+            const uy = dy / dist
+            const tipX = b.x - ux * stopOffset
+            const tipY = b.y - uy * stopOffset
+            const backX = tipX - ux * arrowLen
+            const backY = tipY - uy * arrowLen
+            ctx.moveTo(tipX, tipY)
+            ctx.lineTo(backX - uy * wing, backY + ux * wing)
+            ctx.lineTo(backX + uy * wing, backY - ux * wing)
+            ctx.closePath()
+          }
+        }
+        ctx.fill()
+      }
+    }
+
+    strokeEdgeBatch(
+      edgeBuckets.dim,
+      palette.edgeDim,
+      Math.max(0.6, (hasHoverFocus ? 0.9 : 0.85) * invZoom),
+      false,
+    )
+    strokeEdgeBatch(
+      edgeBuckets.tag,
+      palette.edgeTag,
+      Math.max(0.75, (cfg.isLocal ? 1.15 : 1.0) * invZoom),
+      cfg.showArrows,
+    )
+    strokeEdgeBatch(
+      edgeBuckets.normal,
+      palette.edgeNormal,
+      Math.max(0.75, (cfg.isLocal ? 1.15 : 1.0) * invZoom),
+      cfg.showArrows,
+    )
+    strokeEdgeBatch(
+      edgeBuckets.active,
+      palette.edgeActive,
+      hasHoverFocus ? Math.max(1.2, 1.8 * invZoom) : Math.max(1, 1.35 * invZoom),
+      cfg.showArrows,
+    )
 
     // 3. 绘制节点（非聚焦节点先画，聚焦节点压在最上层）
     const drawSingleNode = (n: SimNode, focused: boolean) => {
@@ -396,7 +496,7 @@ export function GraphCanvas({
       } else {
         const fill = isActive
           ? palette.accent
-          : getGroupColor(n.data.group, cfg.allGroups, cfg.theme)
+          : (cfg.groupColorMap.get(n.data.group) ?? cfg.defaultNodeColor)
         ctx.beginPath()
         ctx.arc(n.x, n.y, r, 0, Math.PI * 2)
         ctx.fillStyle = fill
@@ -477,6 +577,20 @@ export function GraphCanvas({
     labelCandidates.sort((a, b) => b.priority - a.priority)
     const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = []
 
+    // 按屏幕字号缓存屏幕空间文字宽度（metrics.width * zoom），避免低缩放分桶造成底框偏差
+    const fontKey = String(Math.round(screenFontPx * 4))
+    if (textWidthCacheRef.current.fontKey !== fontKey) {
+      textWidthCacheRef.current = { fontKey, map: new Map() }
+    }
+    const widthMap = textWidthCacheRef.current.map
+    const measureCachedScreenWidth = (text: string): number => {
+      const cached = widthMap.get(text)
+      if (cached !== undefined) return cached
+      const sw = ctx.measureText(text).width * zoom
+      if (widthMap.size < 2000) widthMap.set(text, sw)
+      return sw
+    }
+
     for (const cand of labelCandidates) {
       const n = cand.node
       const labelY = n.y + n.radius + 5 * invZoom
@@ -488,8 +602,9 @@ export function GraphCanvas({
       }
 
       const text = truncateLabel(n.data.label, cfg.isLocal ? 14 : 22)
-      const metrics = ctx.measureText(text)
-      const screenW = metrics.width * zoom + 8
+      const measuredScreenW = measureCachedScreenWidth(text)
+      const measuredWorldW = measuredScreenW * invZoom
+      const screenW = measuredScreenW + 8
       const screenH = screenFontPx + 4
       const box = {
         x1: screenCx - screenW * 0.5,
@@ -516,7 +631,7 @@ export function GraphCanvas({
       if (cand.pill) {
         const padX = 5 * invZoom
         const padY = 2 * invZoom
-        const boxW = metrics.width + padX * 2
+        const boxW = measuredWorldW + padX * 2
         const boxH = fontSize + padY * 2
         drawRoundedRect(ctx, n.x - boxW / 2, labelY - padY, boxW, boxH, 4 * invZoom)
         ctx.fillStyle = palette.pillBg
@@ -580,7 +695,8 @@ export function GraphCanvas({
     // 若悬停或拖拽的节点已被过滤或被 SSE 删除，立刻清理状态，防止全图永久暗态或残留 tooltip
     if (hoveredIdRef.current && !graph.nodes.some((n) => n.id === hoveredIdRef.current)) {
       hoveredIdRef.current = null
-      setHoveredTooltip(null)
+      hoveredTooltipIdRef.current = null
+      setHoveredNode(null)
       setCursorMode('default')
       onHoverNodeRef.current?.(null)
     }
@@ -604,7 +720,8 @@ export function GraphCanvas({
       sim.alpha = sim.alphaMin
     }
 
-    if (forceReset || !hadNodes || needsFitRef.current) {
+    // 搜索临时 0 命中再恢复时，若用户已手动交互过视口则保持原平移/缩放不重置
+    if (forceReset || needsFitRef.current || (!hadNodes && !userInteractedRef.current)) {
       fitViewNow()
     } else {
       drawFrame()
@@ -691,12 +808,13 @@ export function GraphCanvas({
     return undefined
   }, [drawFrame, fitViewNow])
 
-  // 卸载时清理 RAF
+  // 卸载时清理 RAF，并重置 ref 防止 React StrictMode 重挂载后 scheduleLoop 短路
   useEffect(() => {
     return () => {
       if (rafRef.current !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(rafRef.current)
       }
+      rafRef.current = null
     }
   }, [])
 
@@ -778,10 +896,17 @@ export function GraphCanvas({
       }
       if (hit) {
         setCursorMode(hit.data.kind === 'unresolved' ? 'default' : 'pointer')
-        setHoveredTooltip({ node: hit.data, x: sx, y: sy })
+        applyTooltipPos(sx, sy)
+        if (hoveredTooltipIdRef.current !== hit.id) {
+          hoveredTooltipIdRef.current = hit.id
+          setHoveredNode(hit.data)
+        }
       } else {
         setCursorMode('default')
-        setHoveredTooltip(null)
+        if (hoveredTooltipIdRef.current !== null) {
+          hoveredTooltipIdRef.current = null
+          setHoveredNode(null)
+        }
       }
     }
 
@@ -860,7 +985,10 @@ export function GraphCanvas({
       if (!moved && Math.hypot(dxTotal, dyTotal) >= 5) {
         moved = true
         setCursorMode('grabbing')
-        setHoveredTooltip(null)
+        if (hoveredTooltipIdRef.current !== null) {
+          hoveredTooltipIdRef.current = null
+          setHoveredNode(null)
+        }
       }
       if (!moved) return
 
@@ -941,7 +1069,10 @@ export function GraphCanvas({
         onHoverNodeRef.current?.(null)
         drawFrame()
       }
-      setHoveredTooltip(null)
+      if (hoveredTooltipIdRef.current !== null) {
+        hoveredTooltipIdRef.current = null
+        setHoveredNode(null)
+      }
       setCursorMode('default')
     }
 
@@ -987,17 +1118,15 @@ export function GraphCanvas({
       canvas.removeEventListener('wheel', onWheel)
       canvas.removeEventListener('dblclick', onDoubleClick)
     }
-  }, [drawFrame, fitViewNow, getSim, hitTestNode, scheduleLoop, screenToWorld])
+  }, [applyTooltipPos, drawFrame, fitViewNow, getSim, hitTestNode, scheduleLoop, screenToWorld])
 
-  const tooltipText = hoveredTooltip
-    ? hoveredTooltip.node.kind === 'unresolved'
-      ? `${hoveredTooltip.node.label} · 未创建`
-      : hoveredTooltip.node.kind === 'tag'
-        ? `${hoveredTooltip.node.label} · 标签 (${hoveredTooltip.node.degree})`
-        : hoveredTooltip.node.id
+  const tooltipText = hoveredNode
+    ? hoveredNode.kind === 'unresolved'
+      ? `${hoveredNode.label} · 未创建`
+      : hoveredNode.kind === 'tag'
+        ? `${hoveredNode.label} · 标签 (${hoveredNode.degree})`
+        : hoveredNode.id
     : null
-
-  const tooltipMaxWidth = Math.min(220, Math.max(120, sizeRef.current.width - 24))
 
   return (
     <div
@@ -1011,18 +1140,8 @@ export function GraphCanvas({
         role="img"
         aria-label={ariaLabel ?? (isLocal ? '当前笔记局部关系图谱' : '全局关系图谱')}
       />
-      {hoveredTooltip && tooltipText ? (
-        <div
-          className="graph-tooltip"
-          style={{
-            maxWidth: tooltipMaxWidth,
-            left: Math.min(
-              Math.max(12, hoveredTooltip.x + 12),
-              Math.max(12, sizeRef.current.width - tooltipMaxWidth - 12),
-            ),
-            top: Math.max(10, hoveredTooltip.y - 34),
-          }}
-        >
+      {hoveredNode && tooltipText ? (
+        <div ref={tooltipRef} className="graph-tooltip">
           {tooltipText}
         </div>
       ) : null}

@@ -8,13 +8,14 @@ import {
   statSync,
   unlinkSync,
   writeFileSync,
+  type Dirent,
   type Stats,
 } from 'node:fs'
 import { dirname, join, matchesGlob, relative, sep } from 'node:path'
 import { Document, Scalar, YAMLMap, isMap, parse, parseDocument } from 'yaml'
 import { writeAtomic } from './atomic.ts'
 import { etagOf } from './hash.ts'
-import { isExcluded, normalizeNotePath, resolveDir, resolveNotePath } from './paths.ts'
+import { isExcluded, resolveDir, resolveNotePath } from './paths.ts'
 import { SnapshotStore, type SnapshotRecord } from './snapshot.ts'
 
 /** 一次写入最多允许缩到原体积的这个比例，超出需显式 allowShrink */
@@ -28,10 +29,15 @@ const YAML_NUMBER_RE =
   /^(?:[+-]?(?:\d[\d_]*(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|0[xXoObB][0-9a-fA-F_]+)$/
 const YAML_KEYWORD_RE = /^(?:true|false|null|~|yes|no|on|off|y|n|[+-]?\.inf|\.nan)$/i
 
+export type VaultErrorCode = 'NOT_FOUND'
+
 export class VaultError extends Error {
-  constructor(message: string) {
+  readonly code?: VaultErrorCode
+
+  constructor(message: string, code?: VaultErrorCode) {
     super(message)
     this.name = 'VaultError'
+    this.code = code
   }
 }
 
@@ -105,7 +111,7 @@ function statOrNull(abs: string): Stats | null {
 
 function assertExistingFile(abs: string, rel: string): void {
   const st = statOrNull(abs)
-  if (!st) throw new VaultError(`笔记不存在: ${rel}`)
+  if (!st) throw new VaultError(`笔记不存在: ${rel}`, 'NOT_FOUND')
   if (!st.isFile()) throw new VaultError(`路径不是普通文件: ${rel}`)
 }
 
@@ -239,6 +245,19 @@ function patchFrontmatterContent(
   return `${bom}---\n${rendered}\n---\n${rest}`
 }
 
+function isClosingFence(line: string, fenceChar: '`' | '~', fenceLen: number): boolean {
+  let i = 0
+  while (i < line.length && i < 3 && line[i] === ' ') i++
+  let count = 0
+  while (i < line.length && line[i] === fenceChar) {
+    count++
+    i++
+  }
+  if (count < fenceLen) return false
+  while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i++
+  return i === line.length
+}
+
 function outlineOf(content: string): Heading[] {
   const out: Heading[] = []
   const lines = content.split('\n')
@@ -254,8 +273,8 @@ function outlineOf(content: string): Heading[] {
   for (let i = startLine; i < lines.length; i++) {
     const line = lines[i].replace(/\r$/, '')
     if (fenceChar === null) {
-      // CommonMark：反引号围栏的 info string 不能包含反引号（避免行首内联 ```foo``` 永久吞掉后续标题）
-      const open = /^\s*(?:(`{3,})[^`]*$|(~{3,}))/.exec(line)
+      // CommonMark：围栏前最多 3 空格缩进（4+ 空格为缩进代码块）；反引号围栏 info string 不能含反引号
+      const open = /^ {0,3}(?:(`{3,})[^`]*$|(~{3,}))/.exec(line)
       if (open) {
         const fence = open[1] ?? open[2]
         fenceChar = fence[0] as '`' | '~'
@@ -263,8 +282,7 @@ function outlineOf(content: string): Heading[] {
         continue
       }
     } else {
-      const close = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`)
-      if (close.test(line)) {
+      if (isClosingFence(line, fenceChar, fenceLen)) {
         fenceChar = null
         fenceLen = 0
       }
@@ -366,17 +384,40 @@ export function listNotesStat(
   }
   const out: NoteListStatEntry[] = []
   const walk = (absDir: string): void => {
-    for (const name of readdirSync(absDir)) {
+    let entries: Dirent[]
+    try {
+      entries = readdirSync(absDir, { withFileTypes: true })
+    } catch {
+      // 并发删目录或个别子目录无权限时跳过该分支，不让单目录异常拖垮全库列举
+      return
+    }
+    if (Number.isFinite(limit)) {
+      entries.sort((a, b) => a.name.localeCompare(b.name))
+    }
+    for (const entry of entries) {
       if (out.length >= limit) return
+      // 跳过符号链接：避免悬空软链崩溃、循环软链死递归及借软链越界扫描
+      if (entry.isSymbolicLink()) continue
+      const name = entry.name
       const abs = join(absDir, name)
       const rel = relative(ctx.root, abs).split(sep).join('/')
       if (isExcluded(rel)) continue
-      // 用 lstat 并跳过符号链接：避免悬空软链崩溃、循环软链死递归及借软链越界扫描
-      const st = lstatOrNull(abs)
-      if (!st || st.isSymbolicLink()) continue
-      if (st.isDirectory()) walk(abs)
-      else if (st.isFile() && name.toLowerCase().endsWith('.md')) {
+      if (entry.isDirectory()) {
+        walk(abs)
+        continue
+      }
+      const isKnownFile = entry.isFile()
+      const isUnknownType =
+        !isKnownFile &&
+        !entry.isBlockDevice() &&
+        !entry.isCharacterDevice() &&
+        !entry.isFIFO() &&
+        !entry.isSocket()
+      if (isKnownFile) {
+        if (!name.toLowerCase().endsWith('.md')) continue
         if (opts.glob && !matchesGlob(rel, opts.glob)) continue
+        const st = lstatOrNull(abs)
+        if (!st || st.isSymbolicLink() || !st.isFile()) continue
         out.push({
           path: rel,
           bytes: st.size,
@@ -385,6 +426,23 @@ export function listNotesStat(
           ctimeMs: st.ctimeMs,
           mtimeMs: st.mtimeMs,
         })
+      } else if (isUnknownType) {
+        // 兼容返回 DT_UNKNOWN 的文件系统（部分 XFS ftype=0 / NFS / SMB / FUSE 挂载卷）
+        const st = lstatOrNull(abs)
+        if (!st || st.isSymbolicLink()) continue
+        if (st.isDirectory()) {
+          walk(abs)
+        } else if (st.isFile() && name.toLowerCase().endsWith('.md')) {
+          if (opts.glob && !matchesGlob(rel, opts.glob)) continue
+          out.push({
+            path: rel,
+            bytes: st.size,
+            mtime: st.mtime.toISOString(),
+            ino: st.ino,
+            ctimeMs: st.ctimeMs,
+            mtimeMs: st.mtimeMs,
+          })
+        }
       }
     }
   }
@@ -460,7 +518,7 @@ export function replaceLines(
   }
   const removedLines = lines.slice(opts.startLine - 1, opts.endLine)
   const removed = removedLines.join('\n')
-  const replacement = opts.newStr === '' ? [] : opts.newStr.replace(/\n$/, '').split('\n')
+  const replacement = opts.newStr === '' ? [] : opts.newStr.replace(/\r?\n$/, '').split('\n')
   const nextLines = [
     ...lines.slice(0, opts.startLine - 1),
     ...replacement,
@@ -589,6 +647,15 @@ export function patchFrontmatter(
     throw new VaultError(`etag 不匹配，文件已被改动；请重新读取后再写`)
   }
   const after = patchFrontmatterContent(before, { set: opts.set, remove: removeKeys })
+  if (after === before) {
+    return {
+      path: rel,
+      etag: etagOf(before),
+      size: Buffer.byteLength(before, 'utf8'),
+      changedBytes: 0,
+      snapshotId: null,
+    }
+  }
   const snapshotId = persist(ctx, abs, rel, after)
   ctx.onChange?.({ paths: [rel], structural: false })
   return {
@@ -631,15 +698,15 @@ export function deleteNote(ctx: VaultCtx, path: string): { path: string; trashPa
   return { path: rel, trashPath: rel }
 }
 
-/** 列出快照，最新在前。传 path 时只返回这一篇的；归一化在这里做，与 pruneSnapshots 一致 */
+/** 列出快照，最新在前。传 path 时只返回这一篇的；走路径安全校验与归一化，与 pruneSnapshots 一致 */
 export function listSnapshots(ctx: VaultCtx, path?: string): SnapshotRecord[] {
-  const rel = path === undefined ? undefined : normalizeNotePath(path)
+  const rel = path === undefined ? undefined : resolveNotePath(ctx.root, path).rel
   return storeOf(ctx).list(rel)
 }
 
 /** 删掉超过 days 天的快照本体，返回被删的 id。传 path 时只清理这一篇。回收站不在 `root` 顶层，不受影响 */
 export function pruneSnapshots(ctx: VaultCtx, days: number, path?: string): string[] {
-  const rel = path === undefined ? undefined : normalizeNotePath(path)
+  const rel = path === undefined ? undefined : resolveNotePath(ctx.root, path).rel
   return storeOf(ctx).prune(days, rel)
 }
 

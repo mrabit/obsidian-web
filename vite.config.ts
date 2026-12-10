@@ -24,16 +24,5 @@ export default defineConfig({
   build: {
     outDir: '../dist/web',
     emptyOutDir: true,
-    cssCodeSplit: false,
-    rollupOptions: {
-      output: {
-        codeSplitting: false,
-        entryFileNames: 'assets/app.js',
-        assetFileNames: (assetInfo) =>
-          assetInfo.names?.[0]?.endsWith('.css')
-            ? 'assets/app.css'
-            : 'assets/[name]-[hash][extname]',
-      },
-    },
   },
 })

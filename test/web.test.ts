@@ -12,11 +12,18 @@ import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { afterEach, test } from 'node:test'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { startHttpServer, type HttpOptions } from '../src/http.ts'
+import { resetNoteIndexCache } from '../src/note-index.ts'
+import { resetAssetNameCache } from '../src/web.ts'
 import { makeSandbox, type Sandbox } from './helpers.ts'
+
+afterEach(() => {
+  resetAssetNameCache()
+  resetNoteIndexCache()
+})
 
 type ExtraOpts = Pick<
   HttpOptions,
@@ -29,6 +36,7 @@ function makeWebFixture(): { dir: string; cleanup: () => void } {
   writeFileSync(join(dir, 'index.html'), '<!doctype html><title>Obsidian Preview</title>', 'utf8')
   writeFileSync(join(dir, 'assets', 'app.js'), 'console.log("ok")', 'utf8')
   writeFileSync(join(dir, 'assets', 'app.css'), 'body{margin:0}', 'utf8')
+  writeFileSync(join(dir, 'assets', 'index-Ab12Cd34.js'), 'console.log("hashed")', 'utf8')
   writeFileSync(join(dir, 'secret.txt'), 'TOP_SECRET', 'utf8')
   return {
     dir,
@@ -555,5 +563,40 @@ test('/api/graph 返回全库节点与边，支持 ETag 304 与 HEAD，拒绝非
     const updated = await fetch(`${url}/api/graph`, { headers: { 'if-none-match': etag } })
     assert.equal(updated.status, 200)
     assert.notEqual(updated.headers.get('etag'), etag)
+  })
+})
+
+test('静态资源支持带哈希 immutable 强缓存与 ETag 304 协商，/api/asset?name= 缓存命中时仍防祖先目录软链逃逸', async () => {
+  await withWebServer(async ({ url, sb }) => {
+    // 1. 带哈希静态资源返回 immutable 且支持 304
+    const hashedRes = await fetch(`${url}/assets/index-Ab12Cd34.js`)
+    assert.equal(hashedRes.status, 200)
+    assert.match(hashedRes.headers.get('cache-control') ?? '', /immutable/)
+    const etag = hashedRes.headers.get('etag')
+    assert.ok(etag)
+    const hashed304 = await fetch(`${url}/assets/index-Ab12Cd34.js`, {
+      headers: { 'if-none-match': etag },
+    })
+    assert.equal(hashed304.status, 304)
+
+    // 2. /api/asset?name= 缓存命中后，若祖先目录被换成指向 vault 外的软链，必须拦截返回 404
+    sb.write('imgs/logo.png', 'SAFE_PNG')
+    const first = await fetch(`${url}/api/asset?name=logo.png`)
+    assert.equal(first.status, 200)
+    assert.equal(await first.text(), 'SAFE_PNG')
+
+    // 把 imgs/ 替换成指向 vault 外目录（内含同名 logo.png）的符号链接
+    const outsideDir = mkdtempSync(join(tmpdir(), 'obsidian-outside-asset-'))
+    try {
+      writeFileSync(join(outsideDir, 'logo.png'), 'LEAKED_PNG', 'utf8')
+      rmSync(join(sb.vault, 'imgs'), { recursive: true, force: true })
+      symlinkSync(outsideDir, join(sb.vault, 'imgs'))
+
+      const second = await fetch(`${url}/api/asset?name=logo.png`)
+      assert.equal(second.status, 404, '祖先目录被换为外部软链后，缓存快路径不得越界读取')
+      assert.doesNotMatch(await second.text(), /LEAKED_PNG/)
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true })
+    }
   })
 })

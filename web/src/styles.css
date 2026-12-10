@@ -102,6 +102,9 @@ body {
 @supports not selector(::-webkit-scrollbar) {
   .file-tree,
   .search-results,
+  .tag-list,
+  .tag-notes,
+  .graph-settings-panel,
   .reader-scroll,
   .toc-list,
   .quick-list,
@@ -114,6 +117,9 @@ body {
 
 .file-tree::-webkit-scrollbar,
 .search-results::-webkit-scrollbar,
+.tag-list::-webkit-scrollbar,
+.tag-notes::-webkit-scrollbar,
+.graph-settings-panel::-webkit-scrollbar,
 .reader-scroll::-webkit-scrollbar,
 .toc-list::-webkit-scrollbar,
 .quick-list::-webkit-scrollbar,
@@ -125,6 +131,9 @@ body {
 
 .file-tree::-webkit-scrollbar-track,
 .search-results::-webkit-scrollbar-track,
+.tag-list::-webkit-scrollbar-track,
+.tag-notes::-webkit-scrollbar-track,
+.graph-settings-panel::-webkit-scrollbar-track,
 .reader-scroll::-webkit-scrollbar-track,
 .toc-list::-webkit-scrollbar-track,
 .quick-list::-webkit-scrollbar-track,
@@ -135,6 +144,9 @@ body {
 
 .file-tree::-webkit-scrollbar-corner,
 .search-results::-webkit-scrollbar-corner,
+.tag-list::-webkit-scrollbar-corner,
+.tag-notes::-webkit-scrollbar-corner,
+.graph-settings-panel::-webkit-scrollbar-corner,
 .reader-scroll::-webkit-scrollbar-corner,
 .toc-list::-webkit-scrollbar-corner,
 .quick-list::-webkit-scrollbar-corner,
@@ -145,6 +157,7 @@ body {
 
 .reader-scroll::-webkit-scrollbar-thumb,
 .quick-list::-webkit-scrollbar-thumb,
+.graph-settings-panel::-webkit-scrollbar-thumb,
 .code-block pre::-webkit-scrollbar-thumb,
 .table-wrap::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
@@ -155,6 +168,8 @@ body {
 
 .file-tree::-webkit-scrollbar-thumb,
 .search-results::-webkit-scrollbar-thumb,
+.tag-list::-webkit-scrollbar-thumb,
+.tag-notes::-webkit-scrollbar-thumb,
 .toc-list::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb-subtle);
   border-radius: 999px;
@@ -164,6 +179,8 @@ body {
 
 .file-tree:hover::-webkit-scrollbar-thumb,
 .search-results:hover::-webkit-scrollbar-thumb,
+.tag-list:hover::-webkit-scrollbar-thumb,
+.tag-notes:hover::-webkit-scrollbar-thumb,
 .toc-list:hover::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
   border: 1px solid transparent;
@@ -172,6 +189,9 @@ body {
 
 .file-tree::-webkit-scrollbar-thumb:hover,
 .search-results::-webkit-scrollbar-thumb:hover,
+.tag-list::-webkit-scrollbar-thumb:hover,
+.tag-notes::-webkit-scrollbar-thumb:hover,
+.graph-settings-panel::-webkit-scrollbar-thumb:hover,
 .reader-scroll::-webkit-scrollbar-thumb:hover,
 .toc-list::-webkit-scrollbar-thumb:hover,
 .quick-list::-webkit-scrollbar-thumb:hover,
@@ -182,10 +202,20 @@ body {
   background-clip: content-box;
 }
 
+/* ── 键盘焦点环（避免 outline:none 失去可见焦点） ── */
+button:focus-visible,
+a:focus-visible,
+summary:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
 /* ── 三栏骨架 ── */
 .app-shell {
   display: flex;
   height: 100vh;
+  height: 100dvh;
   width: 100vw;
   overflow: hidden;
 }
@@ -207,6 +237,7 @@ body {
 .sidebar-left.is-collapsed {
   width: 0;
   border-right-width: 0;
+  visibility: hidden;
 }
 
 .sidebar-right {
@@ -217,6 +248,7 @@ body {
 .sidebar-right.is-collapsed {
   width: 0;
   border-left-width: 0;
+  visibility: hidden;
 }
 
 .sidebar-header {
@@ -1624,7 +1656,8 @@ details.callout > summary.callout-title {
     scroll-behavior: auto;
   }
 
-  .sidebar {
+  .sidebar,
+  .tree-chevron {
     transition: none;
   }
 }
@@ -1960,6 +1993,13 @@ details.callout > summary.callout-title {
   height: 100%;
   padding: 24px;
   text-align: center;
+}
+
+.graph-stage-empty-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  background: color-mix(in srgb, var(--bg-app) 82%, transparent);
 }
 
 .graph-hud-left {

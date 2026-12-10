@@ -7,6 +7,7 @@ import { buildVaultGraph } from '../src/graph.ts'
 import { resetTagIndexCache } from '../src/tags.ts'
 import { buildGraphUrl, buildTagUrl } from '../web/src/api.ts'
 import { GlobalGraphView } from '../web/src/components/GlobalGraphView.tsx'
+import { GraphCanvas } from '../web/src/components/GraphCanvas.tsx'
 import { NoteView } from '../web/src/components/NoteView.tsx'
 import { TocSidebar } from '../web/src/components/TocSidebar.tsx'
 import {
@@ -26,6 +27,9 @@ async function withJsdom(
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
     url: 'http://127.0.0.1/',
   })
+  // jsdom 未实现 Canvas 2D，直接 stub 返回 null 避免大量 stderr 告警噪音
+  dom.window.HTMLCanvasElement.prototype.getContext = (() =>
+    null) as unknown as typeof dom.window.HTMLCanvasElement.prototype.getContext
   const prevWindow = globalThis.window
   const prevDocument = globalThis.document
   const prevHTMLElement = globalThis.HTMLElement
@@ -763,6 +767,109 @@ test('GlobalGraphView 与 TocSidebar 标签开关支持切换与 localStorage �
       const tagBtn = container.querySelector<HTMLButtonElement>('.local-tag-btn')
       assert.equal(tagBtn?.getAttribute('aria-pressed'), 'false')
       assert.equal(container.querySelector('#local-graph-panel canvas'), null)
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+    }
+  })
+})
+
+test('GraphCanvas 在 React StrictMode 双挂载后正确重置 rafRef，动画循环不卡死', async () => {
+  await withJsdom(async (dom, createRoot) => {
+    const prevRaf = globalThis.requestAnimationFrame
+    const prevCancel = globalThis.cancelAnimationFrame
+    let nextId = 1
+    const scheduled: number[] = []
+    const cancelled: number[] = []
+    globalThis.requestAnimationFrame = () => {
+      const id = nextId++
+      scheduled.push(id)
+      return id
+    }
+    globalThis.cancelAnimationFrame = (id: number) => {
+      cancelled.push(id)
+    }
+
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(
+            React.StrictMode,
+            null,
+            React.createElement(GraphCanvas, {
+              graph: {
+                nodes: [
+                  { id: 'a.md', label: 'a', kind: 'note', group: '', degree: 1 },
+                  { id: 'b.md', label: 'b', kind: 'note', group: '', degree: 1 },
+                ],
+                edges: [{ source: 'a.md', target: 'b.md', kind: 'wikilink' }],
+              },
+              allGroups: [],
+              theme: 'dark',
+              variant: 'global',
+              onSelectNode: () => {},
+            }),
+          ),
+        )
+      })
+      // StrictMode 挂载→卸载→重挂载：首轮 RAF 被取消，次轮必须成功重新调度 RAF（>= 2 次）
+      assert.ok(cancelled.length >= 1, 'StrictMode cleanup 应取消首轮 RAF')
+      assert.ok(
+        scheduled.length >= 2,
+        `重挂载后 rafRef 必须已重置并重新调度 RAF，实际 scheduled=${scheduled.length}`,
+      )
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+      globalThis.requestAnimationFrame = prevRaf
+      globalThis.cancelAnimationFrame = prevCancel
+    }
+  })
+})
+
+test('GlobalGraphView 搜索瞬时 0 命中时保留 GraphCanvas 挂载并叠加空状态覆层', async () => {
+  await withJsdom(async (dom, createRoot) => {
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(GlobalGraphView, {
+            graph: {
+              nodes: [{ id: 'a.md', label: 'alpha', kind: 'note', group: '', degree: 0 }],
+              edges: [],
+            },
+            graphError: null,
+            onRetryGraph: () => {},
+            theme: 'dark',
+            activeNotePath: null,
+            onOpenNote: () => {},
+            onOpenTag: () => {},
+          }),
+        )
+      })
+      const canvasBefore = container.querySelector('canvas.graph-canvas')
+      assert.ok(canvasBefore)
+
+      const input = container.querySelector<HTMLInputElement>('#graph-search-input')!
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(
+          dom.window.HTMLInputElement.prototype,
+          'value',
+        )?.set
+        setter?.call(input, 'no-match-zzz')
+        input.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+      })
+      assert.ok(container.querySelector('.graph-stage-empty-overlay'), '应展示空状态覆层')
+      assert.equal(
+        container.querySelector('canvas.graph-canvas'),
+        canvasBefore,
+        '0 命中时不得卸载重建 canvas 节点',
+      )
     } finally {
       await act(async () => {
         root.unmount()

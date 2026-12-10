@@ -1,7 +1,13 @@
 import { extname } from 'node:path'
-import { buildLinkIndex, resolveRawLink } from './backlinks.ts'
-import { createNotePathIndex, type NoteLinkKind } from './note-links.ts'
-import { buildTagIndex } from './tags.ts'
+import { resolveRawLink } from './backlinks.ts'
+import { etagOf } from './hash.ts'
+import {
+  getDerivedView,
+  getVaultPathIndex,
+  syncVaultNoteIndex,
+  type VaultNoteIndexState,
+} from './note-index.ts'
+import type { NoteLinkKind } from './note-links.ts'
 import type { VaultCtx } from './vault.ts'
 
 export type GraphNodeKind = 'note' | 'unresolved' | 'tag'
@@ -29,6 +35,11 @@ export interface GraphEdge {
 export interface VaultGraph {
   nodes: GraphNode[]
   edges: GraphEdge[]
+}
+
+export interface SerializedVaultGraph {
+  body: string
+  etag: string
 }
 
 /** 常见非 Markdown 附件扩展名：未命中笔记时不视为「未创建笔记」悬空节点 */
@@ -101,7 +112,7 @@ function normalizeUnresolvedTarget(rawTarget: string): string | null {
   const cleaned = rawTarget
     .trim()
     .replace(/\\/g, '/')
-    .replace(/^\.\//, '')
+    .replace(/^(?:\.\/)+/, '')
     .replace(/^\/+/, '')
     .replace(/\/+$/, '')
   if (!cleaned || cleaned.includes('\0')) return null
@@ -111,14 +122,8 @@ function normalizeUnresolvedTarget(rawTarget: string): string | null {
   return withoutMd || null
 }
 
-/**
- * 构建整个 vault 的关系图谱数据（笔记节点 + 悬空双链节点 + 标签节点 + 有向边）。
- * 复用 `backlinks.ts` 与 `tags.ts` 的按文件增量缓存，节点与边均确定性排序以保证 ETag 稳定。
- */
-export function buildVaultGraph(ctx: VaultCtx): VaultGraph {
-  const linkIndex = buildLinkIndex(ctx)
-  const allNotePaths = [...linkIndex.keys()].sort((a, b) => a.localeCompare(b))
-  const pathIndex = createNotePathIndex(allNotePaths)
+function computeVaultGraph(state: VaultNoteIndexState): VaultGraph {
+  const { sortedPaths: allNotePaths, pathIndex } = getVaultPathIndex(state)
 
   const nodeMap = new Map<string, GraphNode>()
   for (const relPath of allNotePaths) {
@@ -142,11 +147,12 @@ export function buildVaultGraph(ctx: VaultCtx): VaultGraph {
     }
   }
 
-  // 按排序后的路径遍历，保证悬空节点首次出现的大小写标签确定
+  // 按排序后的路径单趟汇总链接边、悬空节点与标签边（同一份快照，无跨扫描窗口不一致）
   for (const sourcePath of allNotePaths) {
-    const links = linkIndex.get(sourcePath)
-    if (!links) continue
-    for (const link of links) {
+    const entry = state.notes.get(sourcePath)
+    if (!entry) continue
+
+    for (const link of entry.links) {
       const resolved = resolveRawLink(link, sourcePath, pathIndex)
       if (resolved !== null) {
         addEdge(sourcePath, resolved, link.kind)
@@ -168,25 +174,19 @@ export function buildVaultGraph(ctx: VaultCtx): VaultGraph {
       }
       addEdge(sourcePath, unresolvedId, link.kind)
     }
-  }
 
-  // 合并标签节点与 note -> tag 边（先过滤有效路径，避免跨扫描窗口留下 0 度孤立标签节点）
-  const tagIndex = buildTagIndex(ctx)
-  for (const entry of tagIndex) {
-    const validPaths = entry.paths.filter((p) => nodeMap.has(p))
-    if (validPaths.length === 0) continue
-    const tagId = `tag:${entry.tag.toLowerCase()}`
-    if (!nodeMap.has(tagId)) {
-      nodeMap.set(tagId, {
-        id: tagId,
-        label: `#${entry.tag}`,
-        kind: 'tag',
-        group: '',
-        degree: 0,
-      })
-    }
-    for (const notePath of validPaths) {
-      addEdge(notePath, tagId, 'tag')
+    for (const tag of entry.tags) {
+      const tagId = `tag:${tag.toLowerCase()}`
+      if (!nodeMap.has(tagId)) {
+        nodeMap.set(tagId, {
+          id: tagId,
+          label: `#${tag}`,
+          kind: 'tag',
+          group: '',
+          degree: 0,
+        })
+      }
+      addEdge(sourcePath, tagId, 'tag')
     }
   }
 
@@ -209,4 +209,29 @@ export function buildVaultGraph(ctx: VaultCtx): VaultGraph {
   )
 
   return { nodes, edges }
+}
+
+/**
+ * 构建整个 vault 的关系图谱数据（笔记节点 + 悬空双链节点 + 标签节点 + 有向边）。
+ * 复用 `note-index.ts` 的单一按文件增量缓存与 revision 派生缓存，节点与边均确定性排序以保证 ETag 稳定。
+ */
+export function buildVaultGraph(ctx: VaultCtx): VaultGraph {
+  const state = syncVaultNoteIndex(ctx)
+  const cached = getDerivedView<VaultGraph>(state, 'graph', computeVaultGraph)
+  return {
+    nodes: cached.nodes.map((n) => ({ ...n })),
+    edges: cached.edges.map((e) => ({ ...e })),
+  }
+}
+
+/**
+ * 构建并缓存序列化后的图谱 JSON 与 ETag，供 `/api/graph` 在无变动时 O(1) 完成 304 协商。
+ */
+export function buildVaultGraphSerialized(ctx: VaultCtx): SerializedVaultGraph {
+  const state = syncVaultNoteIndex(ctx)
+  return getDerivedView<SerializedVaultGraph>(state, 'graphSerialized', (s) => {
+    const graph = getDerivedView<VaultGraph>(s, 'graph', computeVaultGraph)
+    const body = JSON.stringify(graph)
+    return { body, etag: etagOf(body) }
+  })
 }

@@ -1,10 +1,14 @@
 import {
+  Component,
   Fragment,
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   type MouseEvent,
+  type ReactNode,
   type RefObject,
 } from 'react'
 import type { BacklinkItem, NoteListItem, NotePayload, VaultGraphPayload } from '../api.ts'
@@ -12,7 +16,63 @@ import { slugifyHeading } from '../markdown.ts'
 import type { FrontmatterHighlight } from '../searchHighlight.ts'
 import type { SyncStatus } from '../sync.ts'
 import { normalizeFrontmatterTag, splitFrontmatterTagValue } from '../../../src/tag-syntax.ts'
-import { GlobalGraphView } from './GlobalGraphView.tsx'
+
+const LazyGlobalGraphView = lazy(() =>
+  import('./GlobalGraphView.tsx').then((m) => ({ default: m.GlobalGraphView })),
+)
+
+interface GraphErrorBoundaryState {
+  error: Error | null
+}
+
+/** 兜底懒加载图谱 chunk 404（服务发版后旧页未刷新）或瞬态网络异常，避免白屏崩溃 */
+class GraphErrorBoundary extends Component<{ children: ReactNode }, GraphErrorBoundaryState> {
+  state: GraphErrorBoundaryState = { error: null }
+
+  static getDerivedStateFromError(error: Error): GraphErrorBoundaryState {
+    return { error }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <section className="graph-stage graph-stage-state" aria-label="关系图谱">
+          <div className="load-error-banner" role="alert">
+            <p>关系图谱模块加载失败（服务可能已更新，请刷新页面）</p>
+            <button
+              type="button"
+              className="text-btn"
+              onClick={() => {
+                if (
+                  typeof window !== 'undefined' &&
+                  typeof window.location?.reload === 'function'
+                ) {
+                  window.location.reload()
+                } else {
+                  this.setState({ error: null })
+                }
+              }}
+            >
+              刷新页面
+            </button>
+          </div>
+        </section>
+      )
+    }
+    return this.props.children
+  }
+}
+
+function preferredScrollBehavior(): ScrollBehavior {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  ) {
+    return 'auto'
+  }
+  return 'smooth'
+}
 
 export interface NoteViewProps {
   notes: NoteListItem[]
@@ -40,6 +100,8 @@ export interface NoteViewProps {
   readerScrollRef: RefObject<HTMLElement | null>
   articleContentRef: RefObject<HTMLDivElement | null>
   onScroll: () => void
+  leftExpanded?: boolean
+  rightExpanded?: boolean
   onToggleLeft: () => void
   onToggleRight: () => void
   onToggleGraph: () => void
@@ -292,6 +354,8 @@ export function NoteView({
   readerScrollRef,
   articleContentRef,
   onScroll,
+  leftExpanded,
+  rightExpanded,
   onToggleLeft,
   onToggleRight,
   onToggleGraph,
@@ -362,7 +426,7 @@ export function NoteView({
       const el =
         findElementById(container, id) ??
         findElementById(container, slugifyHeading(safeDecodeFragment(id)))
-      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      if (el) el.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'start' })
     }
   }
 
@@ -376,6 +440,7 @@ export function NoteView({
             className="icon-btn"
             title="折叠/展开左侧边栏"
             aria-label="折叠/展开左侧边栏"
+            aria-expanded={leftExpanded}
             onClick={onToggleLeft}
           >
             ☰
@@ -460,6 +525,7 @@ export function NoteView({
               className="icon-btn"
               title="折叠/展开右侧大纲"
               aria-label="折叠/展开右侧大纲"
+              aria-expanded={rightExpanded}
               onClick={onToggleRight}
             >
               ≣
@@ -478,15 +544,25 @@ export function NoteView({
       ) : null}
 
       {viewMode === 'graph' ? (
-        <GlobalGraphView
-          graph={graph}
-          graphError={graphError}
-          onRetryGraph={onRetryGraph}
-          theme={theme}
-          activeNotePath={activeGraphNotePath ?? currentPath}
-          onOpenNote={handleOpenGraphNote}
-          onOpenTag={onOpenTag}
-        />
+        <GraphErrorBoundary>
+          <Suspense
+            fallback={
+              <section className="graph-stage graph-stage-state" aria-label="关系图谱">
+                <p className="muted-meta">正在加载关系图谱…</p>
+              </section>
+            }
+          >
+            <LazyGlobalGraphView
+              graph={graph}
+              graphError={graphError}
+              onRetryGraph={onRetryGraph}
+              theme={theme}
+              activeNotePath={activeGraphNotePath ?? currentPath}
+              onOpenNote={handleOpenGraphNote}
+              onOpenTag={onOpenTag}
+            />
+          </Suspense>
+        </GraphErrorBoundary>
       ) : null}
 
       <main

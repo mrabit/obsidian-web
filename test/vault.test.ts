@@ -6,13 +6,17 @@ import {
   appendNote,
   deleteNote,
   listNotes,
+  listSnapshots,
   patchFrontmatter,
+  pruneSnapshots,
   readNote,
   replaceInNote,
   replaceLines,
   setFrontmatterKey,
   writeNote,
 } from '../src/vault.ts'
+import { VaultPathError } from '../src/paths.ts'
+import { readTrash } from '../src/trash.ts'
 import { makeSandbox } from './helpers.ts'
 
 function open(sb: ReturnType<typeof makeSandbox>) {
@@ -410,6 +414,63 @@ test('patchFrontmatter 删光键保留注释不注入 {}、嵌套对象关键字
       () => patchFrontmatter(open(sb), 'nested.md', { set: { title: 'x' }, remove: ['title'] }),
       /不能同时设置和删除/,
     )
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('writeNote 拒绝 create 同名冲突与 overwrite 缺失文件，readTrash 拒绝覆盖已存在文件', () => {
+  const sb = makeSandbox()
+  try {
+    const ctx = open(sb)
+    sb.write('exist.md', 'old\n')
+    assert.throws(
+      () => writeNote(ctx, 'exist.md', { content: 'new\n', mode: 'create' }),
+      (err: unknown) => err instanceof VaultError && /已存在/.test(err.message),
+    )
+    assert.throws(
+      () => writeNote(ctx, 'missing.md', { content: 'new\n', mode: 'overwrite', etag: 'any' }),
+      (err: unknown) => err instanceof VaultError && /不存在/.test(err.message),
+    )
+
+    // 删除进回收站后原位再建同名文件，还原必须报错拒绝覆盖
+    deleteNote(ctx, 'exist.md')
+    sb.write('exist.md', 'newer\n')
+    assert.throws(
+      () => readTrash(ctx, 'exist.md', { preview: false }),
+      (err: unknown) => err instanceof VaultError && /已有同名文件/.test(err.message),
+    )
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('outlineOf 遵循 CommonMark 3 空格围栏上限，replaceLines 剥离 CRLF，patchFrontmatter 无改动不留冗余快照，快照查询校验路径', () => {
+  const sb = makeSandbox()
+  try {
+    const ctx = open(sb)
+    // 4 空格缩进的 ``` 是缩进代码块而非围栏起始，不能吞掉后续标题
+    sb.write('indent.md', ['# H1', '    ```bash', '    echo hi', '## H2'].join('\n') + '\n')
+    const r = readNote(ctx, 'indent.md')
+    assert.deepEqual(r.outline, [
+      { level: 1, text: 'H1', line: 1 },
+      { level: 2, text: 'H2', line: 4 },
+    ])
+
+    // replaceLines 传入 CRLF 结尾时不残留孤立 \r
+    sb.write('crlf.md', 'l1\nl2\nl3\n')
+    replaceLines(ctx, 'crlf.md', { startLine: 2, endLine: 2, newStr: 'updated\r\n' })
+    assert.equal(readFileSync(sb.vault + '/crlf.md', 'utf8'), 'l1\nupdated\nl3\n')
+
+    // patchFrontmatter 实际无改动（删不存在键）不写冗余快照
+    sb.write('noop.md', '---\ntitle: keep\n---\nbody\n')
+    const noopRes = patchFrontmatter(ctx, 'noop.md', { remove: ['not_exists'] })
+    assert.equal(noopRes.snapshotId, null)
+    assert.equal(listSnapshots(ctx, 'noop.md').length, 0)
+
+    // listSnapshots / pruneSnapshots 拒绝越界与尾斜杠路径
+    assert.throws(() => listSnapshots(ctx, '../outside.md'), VaultPathError)
+    assert.throws(() => pruneSnapshots(ctx, 7, 'dir/'), VaultPathError)
   } finally {
     sb.cleanup()
   }

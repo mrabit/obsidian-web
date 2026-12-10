@@ -233,6 +233,38 @@ export function stripNestedTags(
 }
 
 /**
+ * 统一遍历 marked token 树（含 list.items、table.header/rows 及嵌套 tokens）。
+ * visit 返回 false 时跳过当前 token 的子容器递归，供标签与链接收集共用，防 marked 升级时遍历漂移。
+ */
+export function walkMarkedTokens(
+  tokens: Token[],
+  visit: (token: Tokens.Generic) => boolean | void,
+): void {
+  for (const token of tokens) {
+    const generic = token as Tokens.Generic
+    if (visit(generic) === false) continue
+    if (Array.isArray(generic.tokens)) walkMarkedTokens(generic.tokens as Token[], visit)
+    if (Array.isArray(generic.items)) {
+      for (const item of generic.items as Tokens.Generic[]) {
+        if (Array.isArray(item.tokens)) walkMarkedTokens(item.tokens as Token[], visit)
+      }
+    }
+    if (Array.isArray(generic.header)) {
+      for (const cell of generic.header as Tokens.Generic[]) {
+        if (Array.isArray(cell.tokens)) walkMarkedTokens(cell.tokens as Token[], visit)
+      }
+    }
+    if (Array.isArray(generic.rows)) {
+      for (const row of generic.rows as Tokens.Generic[][]) {
+        for (const cell of row) {
+          if (Array.isArray(cell.tokens)) walkMarkedTokens(cell.tokens as Token[], visit)
+        }
+      }
+    }
+  }
+}
+
+/**
  * 收集 token 树里所有 tag token 的标签名（按小写去重，保留首次出现的写法）。
  * Obsidian 的行为就是「tag 大小写不敏感，显示用首次创建的写法」。
  */
@@ -240,32 +272,13 @@ export function collectTagsFromTokens(
   tokens: Token[],
   out: Map<string, string> = new Map(),
 ): Map<string, string> {
-  for (const token of tokens) {
-    const generic = token as Tokens.Generic
+  walkMarkedTokens(tokens, (generic) => {
     if (generic.type === 'tag') {
       const tag = String(generic.tag)
       const key = tag.toLowerCase()
       if (!out.has(key)) out.set(key, tag)
     }
-    if (Array.isArray(generic.tokens)) collectTagsFromTokens(generic.tokens as Token[], out)
-    if (Array.isArray(generic.items)) {
-      for (const item of generic.items as Tokens.Generic[]) {
-        if (Array.isArray(item.tokens)) collectTagsFromTokens(item.tokens as Token[], out)
-      }
-    }
-    if (Array.isArray(generic.header)) {
-      for (const cell of generic.header as Tokens.Generic[]) {
-        if (Array.isArray(cell.tokens)) collectTagsFromTokens(cell.tokens as Token[], out)
-      }
-    }
-    if (Array.isArray(generic.rows)) {
-      for (const row of generic.rows as Tokens.Generic[][]) {
-        for (const cell of row) {
-          if (Array.isArray(cell.tokens)) collectTagsFromTokens(cell.tokens as Token[], out)
-        }
-      }
-    }
-  }
+  })
   return out
 }
 

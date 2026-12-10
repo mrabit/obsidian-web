@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, type Stats } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, type Dirent, type Stats } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 import { isExcluded } from './paths.ts'
 import type { VaultChangeNotice } from './vault.ts'
@@ -19,7 +19,6 @@ export interface SseClient {
 
 export interface VaultChangeHubOptions {
   root: string
-  snapshots: string
   watchIntervalMs?: number
   heartbeatIntervalMs?: number
   debounceMs?: number
@@ -34,27 +33,52 @@ function lstatOrNull(abs: string): Stats | null {
   }
 }
 
-/** 轻量扫描 vault 内全部 .md 文件的指纹（mtimeMs + size），与 listNotes 口径一致 */
+function fingerprintOf(st: Stats): string {
+  return `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`
+}
+
+/** 轻量扫描 vault 内全部 .md 文件的指纹（ino/size/mtimeMs/ctimeMs），与索引缓存及 listNotes 口径一致 */
 function scanVaultFingerprints(root: string): Map<string, string> {
   const map = new Map<string, string>()
   if (!existsSync(root)) return map
   const walk = (absDir: string): void => {
-    let entries: string[]
+    let entries: Dirent[]
     try {
-      entries = readdirSync(absDir)
+      entries = readdirSync(absDir, { withFileTypes: true })
     } catch {
       return
     }
-    for (const name of entries) {
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue
+      const name = entry.name
       const abs = join(absDir, name)
       const rel = relative(root, abs).split(sep).join('/')
       if (isExcluded(rel)) continue
-      const st = lstatOrNull(abs)
-      if (!st || st.isSymbolicLink()) continue
-      if (st.isDirectory()) {
+      if (entry.isDirectory()) {
         walk(abs)
-      } else if (st.isFile() && name.toLowerCase().endsWith('.md')) {
-        map.set(rel, `${st.mtimeMs}:${st.size}`)
+        continue
+      }
+      const isKnownFile = entry.isFile()
+      const isUnknownType =
+        !isKnownFile &&
+        !entry.isBlockDevice() &&
+        !entry.isCharacterDevice() &&
+        !entry.isFIFO() &&
+        !entry.isSocket()
+      if (isKnownFile) {
+        if (!name.toLowerCase().endsWith('.md')) continue
+        const st = lstatOrNull(abs)
+        if (!st || st.isSymbolicLink() || !st.isFile()) continue
+        map.set(rel, fingerprintOf(st))
+      } else if (isUnknownType) {
+        // 兼容返回 DT_UNKNOWN 的文件系统（部分 XFS / NFS / SMB / FUSE 挂载卷）
+        const st = lstatOrNull(abs)
+        if (!st || st.isSymbolicLink()) continue
+        if (st.isDirectory()) {
+          walk(abs)
+        } else if (st.isFile() && name.toLowerCase().endsWith('.md')) {
+          map.set(rel, fingerprintOf(st))
+        }
       }
     }
   }
@@ -130,7 +154,7 @@ export class VaultChangeHub {
         }
         const st = lstatOrNull(join(this.root, rel))
         if (st && !st.isSymbolicLink() && st.isFile()) {
-          this.lastSnapshot.set(rel, `${st.mtimeMs}:${st.size}`)
+          this.lastSnapshot.set(rel, fingerprintOf(st))
         } else {
           this.lastSnapshot.delete(rel)
         }
@@ -239,6 +263,11 @@ export class VaultChangeHub {
         client.send(event, data)
       } catch {
         this.clients.delete(client)
+        try {
+          client.close()
+        } catch {
+          // 忽略关闭异常
+        }
       }
     }
     if (this.clients.size === 0) {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { afterEach, test } from 'node:test'
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -10,8 +10,18 @@ import {
   readNote,
   writeNote,
 } from '../src/vault.ts'
-import { createRgCollector, searchNotes } from '../src/search.ts'
+import {
+  SearchAbortedError,
+  createRgCollector,
+  isUnsafeRegex,
+  resetRgAvailabilityCache,
+  searchNotes,
+} from '../src/search.ts'
 import { makeSandbox } from './helpers.ts'
+
+afterEach(() => {
+  resetRgAvailabilityCache()
+})
 
 test('searchNotes 按内容搜索返回行号和上下文', async () => {
   const sb = makeSandbox()
@@ -290,6 +300,95 @@ test('restoreSnapshot 恢复前给当前状态留快照，所以可以再撤销'
     restoreSnapshot(ctx, r.snapshotId!)
     const snaps = listSnapshots(ctx)
     assert.ok(snaps.length >= 2)
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('isUnsafeRegex 拦截字面量重叠分支重复组 ReDoS，searchNotes 拦截 NUL 与超长字面量查询', async () => {
+  assert.equal(isUnsafeRegex('(a|a)+$'), true)
+  assert.equal(isUnsafeRegex('(a|aa)+$'), true)
+  assert.equal(isUnsafeRegex('(?:ab|a)+$'), true)
+  assert.equal(isUnsafeRegex('((a|a))+$'), true)
+  assert.equal(isUnsafeRegex('(?:(a|aa))+$'), true)
+  assert.equal(isUnsafeRegex('foo|bar'), false)
+
+  const sb = makeSandbox()
+  try {
+    sb.write('a.md', 'hello world\n')
+    const ctx = { root: sb.vault, snapshots: sb.snapshots }
+    await assert.rejects(
+      () => searchNotes(ctx, { query: 'a\0b', engine: 'auto' }),
+      (err: unknown) => err instanceof VaultError && /NUL/.test(err.message),
+    )
+    await assert.rejects(
+      () => searchNotes(ctx, { query: 'x'.repeat(5000), regex: false, engine: 'auto' }),
+      (err: unknown) => err instanceof VaultError && /上限/.test(err.message),
+    )
+    await assert.rejects(
+      () => searchNotes(ctx, { query: '(a|a)+$', regex: true, pathOnly: true }),
+      (err: unknown) => err instanceof VaultError && /回溯/.test(err.message),
+    )
+    await assert.rejects(
+      () => searchNotes(ctx, { query: 'x'.repeat(501), regex: true, engine: 'js' }),
+      (err: unknown) => err instanceof VaultError && /上限/.test(err.message),
+    )
+    await assert.rejects(
+      () => searchNotes(ctx, { query: 'hello', contextLines: 6 }),
+      (err: unknown) => err instanceof VaultError && /contextLines/.test(err.message),
+    )
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('createRgCollector 在 contextLines > 0 时也能在单文件攒齐后文后提前早停', () => {
+  let stopped = false
+  const collector = createRgCollector({
+    vaultRoot: '/vault',
+    contextLines: 1,
+    limit: 1,
+    onLimitReached: () => {
+      stopped = true
+    },
+  })
+  const push = (ev: unknown) => collector.pushLine(JSON.stringify(ev))
+  push({ type: 'begin', data: { path: { text: '/vault/big.md' } } })
+  push({ type: 'context', data: { line_number: 1, lines: { text: 'before\n' } } })
+  push({ type: 'match', data: { line_number: 2, lines: { text: 'hit-1\n' } } })
+  assert.equal(stopped, false, '尚未收齐第 1 条命中的后文行，不能过早停止')
+  // 收到最后一行后文（stopAfterLine=3）即刻冲刷并早停，无需再扫大文件剩余内容
+  push({ type: 'context', data: { line_number: 3, lines: { text: 'after-1\n' } } })
+  assert.equal(stopped, true, '收齐后文后应立刻在单文件内早停')
+  assert.equal(collector.hits.length, 1)
+  assert.deepEqual(collector.hits[0], {
+    path: 'big.md',
+    line: 2,
+    text: 'hit-1',
+    before: ['before'],
+    after: ['after-1'],
+  })
+})
+
+test('searchNotes 在 engine=auto 遇 rg ENOENT 时自动回退纯 JS，且支持 AbortSignal 取消', async () => {
+  const sb = makeSandbox()
+  try {
+    sb.write('a.md', 'hello fallback\n')
+    const ctx = { root: sb.vault, snapshots: sb.snapshots }
+    const hits = await searchNotes(ctx, {
+      query: 'fallback',
+      engine: 'auto',
+      rgBin: '/non-existent-rg-binary-for-test',
+    })
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].path, 'a.md')
+
+    const ac = new AbortController()
+    ac.abort()
+    await assert.rejects(
+      () => searchNotes(ctx, { query: 'fallback', engine: 'js', signal: ac.signal }),
+      SearchAbortedError,
+    )
   } finally {
     sb.cleanup()
   }

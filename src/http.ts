@@ -223,7 +223,6 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
         }))
   const hub = new VaultChangeHub({
     root: opts.root,
-    snapshots: opts.snapshots,
     watchIntervalMs: opts.watchIntervalMs,
     heartbeatIntervalMs: opts.heartbeatIntervalMs,
     maxClients: opts.maxSseClients,
@@ -345,16 +344,18 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
               client,
               error: err.message,
             })
+            req.on('error', () => {})
             if (!res.headersSent && !res.destroyed) {
               res.writeHead(413, {
                 'content-type': 'application/json',
                 connection: 'close',
               })
-              res.end(JSON.stringify({ error: 'payload too large' }))
+              res.end(JSON.stringify({ error: 'payload too large' }), () => {
+                if (!req.destroyed) req.destroy()
+              })
+            } else if (!req.destroyed) {
+              req.destroy()
             }
-            // 排空请求体前先挂 error 监听，防止客户端 RST 触发未捕获的流错误
-            req.on('error', () => {})
-            req.resume()
             return
           }
           audit?.logHttpError({
@@ -427,8 +428,8 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
           }
         }
         res.on('close', () => {
-          void transport.close()
-          void mcp.close()
+          void transport.close().catch(() => {})
+          void mcp.close().catch(() => {})
         })
 
         await mcp.connect(transport)
@@ -488,13 +489,19 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
         }
         if (!res.headersSent && !res.destroyed) {
           res.writeHead(500, { 'content-type': 'application/json' })
-          res.end(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              error: { code: -32603, message: 'Internal error' },
-              id: null,
-            }),
-          )
+          if (req.method === 'HEAD') {
+            res.end()
+          } else if (mcpAuditPath !== undefined) {
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                error: { code: -32603, message: 'Internal error' },
+                id: null,
+              }),
+            )
+          } else {
+            res.end(JSON.stringify({ error: 'Internal server error' }))
+          }
         }
       }
     })()

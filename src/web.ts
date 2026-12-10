@@ -12,10 +12,10 @@ import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { findBacklinks } from './backlinks.ts'
 import type { VaultChangeHub } from './events.ts'
-import { buildVaultGraph } from './graph.ts'
+import { buildVaultGraphSerialized } from './graph.ts'
 import { etagOf, etagOfBytes } from './hash.ts'
 import { isExcluded, resolveNotePath, resolveWithin, VaultPathError } from './paths.ts'
-import { searchNotes } from './search.ts'
+import { SearchAbortedError, searchNotes } from './search.ts'
 import { buildTagIndex, expandTagPaths } from './tags.ts'
 import { normalizeTagQuery } from './tag-syntax.ts'
 import { VaultError, listNotes, readNote, type VaultCtx } from './vault.ts'
@@ -27,6 +27,8 @@ export interface WebHandlerOptions {
 }
 
 const SAFE_ASSET_NAME_RE = /^[a-zA-Z0-9._-]+$/
+const HASHED_ASSET_RE = /-[A-Za-z0-9_-]{8,}\.(?:js|css)$/
+const MAX_SSE_BACKPRESSURE_BYTES = 64 * 1024
 
 const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -80,23 +82,19 @@ function etagMatchesHeader(ifNoneMatch: string | undefined, etag: string): boole
 }
 
 function serveStaticFile(
+  req: IncomingMessage,
   res: ServerResponse,
   absPath: string,
   cacheControl: string,
   headOnly: boolean,
   missingStatus = 404,
 ): void {
-  if (!existsSync(absPath)) {
-    res.writeHead(missingStatus, { 'content-type': 'text/plain; charset=utf-8' })
-    res.end(missingStatus === 503 ? 'web assets not built (run npm run build)' : 'not found')
-    return
-  }
-  let st
+  let st: Stats
   try {
     st = statSync(absPath)
   } catch {
     res.writeHead(missingStatus, { 'content-type': 'text/plain; charset=utf-8' })
-    res.end(missingStatus === 503 ? 'web assets unavailable' : 'not found')
+    res.end(missingStatus === 503 ? 'web assets not built (run npm run build)' : 'not found')
     return
   }
   if (!st.isFile()) {
@@ -104,18 +102,43 @@ function serveStaticFile(
     res.end('not found')
     return
   }
+  const etag = etagOf(`${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`)
+  const etagHeader = `"${etag}"`
+  const inm = req.headers['if-none-match']
+  if (etagMatchesHeader(typeof inm === 'string' ? inm : undefined, etag)) {
+    res.writeHead(304, {
+      etag: etagHeader,
+      'cache-control': cacheControl,
+    })
+    res.end()
+    return
+  }
   const ext = extname(absPath).toLowerCase()
   const contentType = CONTENT_TYPES[ext] ?? 'application/octet-stream'
-  const buf = readFileSync(absPath)
+  if (headOnly) {
+    res.writeHead(200, {
+      'content-type': contentType,
+      'content-length': String(st.size),
+      'cache-control': cacheControl,
+      etag: etagHeader,
+    })
+    res.end()
+    return
+  }
+  let buf: Buffer
+  try {
+    buf = readFileSync(absPath)
+  } catch {
+    res.writeHead(missingStatus, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end(missingStatus === 503 ? 'web assets unavailable' : 'not found')
+    return
+  }
   res.writeHead(200, {
     'content-type': contentType,
     'content-length': String(buf.length),
     'cache-control': cacheControl,
+    etag: etagHeader,
   })
-  if (headOnly) {
-    res.end()
-    return
-  }
   res.end(buf)
 }
 
@@ -139,9 +162,21 @@ const ASSET_CONTENT_TYPES: Record<string, string> = {
 /** 单个附件大小上限：防止把超大文件整体读进内存 */
 const MAX_ASSET_BYTES = 32 * 1024 * 1024
 
-/** 按 vault 缓存 `文件名(小写) -> 相对路径`，避免多图笔记每次 304 协商都重复同步扫全库 */
+/** 按 vault 缓存 `文件名(小写) -> 相对路径`（LRU），避免多图笔记每次 304 协商都重复同步扫全库 */
 const ASSET_NAME_CACHE_LIMIT = 2000
 const assetNameCache = new Map<string, Map<string, string>>()
+
+interface CachedAssetEtag {
+  ino: number
+  size: number
+  mtimeMs: number
+  ctimeMs: number
+  etag: string
+}
+
+/** 按绝对路径缓存附件元数据 ETag（LRU），让 304 与 HEAD 协商零读盘、零哈希 */
+const ASSET_ETAG_CACHE_LIMIT = 2000
+const assetEtagCache = new Map<string, CachedAssetEtag>()
 
 function assetNameCacheOf(root: string): Map<string, string> {
   let cache = assetNameCache.get(root)
@@ -152,9 +187,42 @@ function assetNameCacheOf(root: string): Map<string, string> {
   return cache
 }
 
-/** 仅供测试：清空附件名查找缓存 */
+/** 仅供测试：清空附件名查找与 ETag 缓存 */
 export function resetAssetNameCache(): void {
   assetNameCache.clear()
+  assetEtagCache.clear()
+}
+
+function getCachedAssetEtag(abs: string, st: Stats): string | null {
+  const entry = assetEtagCache.get(abs)
+  if (
+    !entry ||
+    entry.ino !== st.ino ||
+    entry.size !== st.size ||
+    entry.mtimeMs !== st.mtimeMs ||
+    entry.ctimeMs !== st.ctimeMs
+  ) {
+    return null
+  }
+  // 刷新 LRU 顺序
+  assetEtagCache.delete(abs)
+  assetEtagCache.set(abs, entry)
+  return entry.etag
+}
+
+function setCachedAssetEtag(abs: string, st: Stats, etag: string): void {
+  if (assetEtagCache.has(abs)) assetEtagCache.delete(abs)
+  else if (assetEtagCache.size >= ASSET_ETAG_CACHE_LIMIT) {
+    const oldest = assetEtagCache.keys().next().value
+    if (oldest !== undefined) assetEtagCache.delete(oldest)
+  }
+  assetEtagCache.set(abs, {
+    ino: st.ino,
+    size: st.size,
+    mtimeMs: st.mtimeMs,
+    ctimeMs: st.ctimeMs,
+    etag,
+  })
 }
 
 /**
@@ -171,18 +239,21 @@ function findAssetByName(root: string, name: string): string | null {
     return null
   }
 
-  // 快路径：命中缓存且目标文件仍在、非软链、不在保留目录，直接复用免全库扫盘
+  // 快路径：命中缓存且整条祖先路径仍安全落在 root 内（防祖先目录被替换为软链）、目标非软链且仍为文件
   const cache = assetNameCacheOf(root)
   const cachedRel = cache.get(wanted)
   if (cachedRel !== undefined) {
-    if (!isExcluded(cachedRel)) {
-      const cachedAbs = join(root, cachedRel)
-      try {
-        const st = lstatSync(cachedAbs)
-        if (!st.isSymbolicLink() && st.isFile()) return cachedAbs
-      } catch {
-        // 文件已被删或移走，下面清缓存并回退全库扫描
+    try {
+      const cachedAbs = resolveWithin(root, cachedRel, { checkExcluded: true })
+      const st = lstatSync(cachedAbs)
+      if (!st.isSymbolicLink() && st.isFile()) {
+        // 刷新 LRU 顺序
+        cache.delete(wanted)
+        cache.set(wanted, cachedRel)
+        return cachedAbs
       }
+    } catch {
+      // 文件已被删、移走或路径经软链越界，下面清缓存并回退全库扫描
     }
     cache.delete(wanted)
   }
@@ -202,8 +273,34 @@ function findAssetByName(root: string, name: string): string | null {
       if (entry.isDirectory()) {
         if (isExcluded(rel)) continue
         walk(join(absDir, entry.name), rel)
-      } else if (entry.isFile() && entry.name.toLowerCase() === wanted) {
-        if (found === null || rel.localeCompare(found) < 0) found = rel
+        continue
+      }
+      const isKnownFile = entry.isFile()
+      const isUnknownType =
+        !isKnownFile &&
+        !entry.isBlockDevice() &&
+        !entry.isCharacterDevice() &&
+        !entry.isFIFO() &&
+        !entry.isSocket()
+      if (isKnownFile) {
+        if (entry.name.toLowerCase() === wanted) {
+          if (found === null || rel.localeCompare(found) < 0) found = rel
+        }
+      } else if (isUnknownType) {
+        // 兼容返回 DT_UNKNOWN 的文件系统（部分 XFS / NFS / SMB / FUSE 挂载卷）
+        let st: Stats | null = null
+        try {
+          st = lstatSync(join(absDir, entry.name))
+        } catch {
+          // 并发删除或无权限读取，跳过该条目
+        }
+        if (!st || st.isSymbolicLink()) continue
+        if (st.isDirectory()) {
+          if (isExcluded(rel)) continue
+          walk(join(absDir, entry.name), rel)
+        } else if (st.isFile() && entry.name.toLowerCase() === wanted) {
+          if (found === null || rel.localeCompare(found) < 0) found = rel
+        }
       }
     }
   }
@@ -257,23 +354,36 @@ function serveVaultAsset(
     res.end('asset too large')
     return
   }
-  let buf: Buffer
-  try {
-    buf = readFileSync(abs)
-  } catch {
-    notFound()
-    return
+  let buf: Buffer | null = null
+  let etag = getCachedAssetEtag(abs, st)
+  if (etag === null) {
+    try {
+      buf = readFileSync(abs)
+    } catch {
+      notFound()
+      return
+    }
+    etag = etagOfBytes(buf)
+    setCachedAssetEtag(abs, st, etag)
   }
-  const etag = etagOfBytes(buf)
   const inm = req.headers['if-none-match']
   if (etagMatchesHeader(typeof inm === 'string' ? inm : undefined, etag)) {
     res.writeHead(304, { etag: `"${etag}"`, 'cache-control': 'no-cache' })
     res.end()
     return
   }
+  if (!headOnly && buf === null) {
+    try {
+      buf = readFileSync(abs)
+    } catch {
+      notFound()
+      return
+    }
+  }
+  const contentLength = buf !== null ? buf.length : st.size
   const headers: Record<string, string> = {
     'content-type': contentType,
-    'content-length': String(buf.length),
+    'content-length': String(contentLength),
     // 图片允许协商缓存（切笔记回来走 304），但不能长缓存：外部改盘后要能刷出新图
     'cache-control': 'no-cache',
     etag: `"${etag}"`,
@@ -310,7 +420,7 @@ export async function handleWebRequest(
       sendMethodNotAllowed(res, 'GET, HEAD')
       return true
     }
-    serveStaticFile(res, join(webDir, 'index.html'), 'no-cache', method === 'HEAD', 503)
+    serveStaticFile(req, res, join(webDir, 'index.html'), 'no-cache', method === 'HEAD', 503)
     return true
   }
 
@@ -343,7 +453,10 @@ export async function handleWebRequest(
       res.end('bad request')
       return true
     }
-    serveStaticFile(res, join(webDir, 'assets', decoded), 'no-cache', method === 'HEAD', 404)
+    const cacheControl = HASHED_ASSET_RE.test(decoded)
+      ? 'public, max-age=31536000, immutable'
+      : 'no-cache'
+    serveStaticFile(req, res, join(webDir, 'assets', decoded), cacheControl, method === 'HEAD', 404)
     return true
   }
 
@@ -352,7 +465,7 @@ export async function handleWebRequest(
       sendMethodNotAllowed(res, 'GET, HEAD')
       return true
     }
-    const notes = listNotes(opts.ctx, { limit: 10_000 })
+    const notes = listNotes(opts.ctx, { limit: Infinity })
     sendJson(res, 200, { notes, total: notes.length }, method === 'HEAD')
     return true
   }
@@ -383,7 +496,7 @@ export async function handleWebRequest(
         return true
       }
       if (err instanceof VaultError) {
-        const status = err.message.startsWith('笔记不存在:') ? 404 : 400
+        const status = err.code === 'NOT_FOUND' ? 404 : 400
         sendJson(res, status, { error: err.message }, method === 'HEAD')
         return true
       }
@@ -410,6 +523,11 @@ export async function handleWebRequest(
     const limitRaw = limitParam ? Number(limitParam) : 100
     const limit = Number.isFinite(limitRaw) ? Math.min(200, Math.max(1, Math.trunc(limitRaw))) : 100
 
+    const ac = new AbortController()
+    const onClose = () => {
+      if (!res.writableEnded) ac.abort()
+    }
+    req.on('close', onClose)
     try {
       const hits = await searchNotes(opts.ctx, {
         query,
@@ -418,14 +536,22 @@ export async function handleWebRequest(
         ignoreCase,
         contextLines: mode === 'path' ? 0 : 1,
         limit,
+        signal: ac.signal,
       })
-      sendJson(res, 200, { query, mode, hits }, method === 'HEAD')
+      if (!res.destroyed && !res.writableEnded) {
+        sendJson(res, 200, { query, mode, hits }, method === 'HEAD')
+      }
     } catch (err) {
+      if (err instanceof SearchAbortedError) {
+        return true
+      }
       if (err instanceof VaultPathError || err instanceof VaultError) {
         sendJson(res, 400, { error: err.message }, method === 'HEAD')
         return true
       }
       throw err
+    } finally {
+      req.off('close', onClose)
     }
     return true
   }
@@ -523,9 +649,7 @@ export async function handleWebRequest(
       return true
     }
     try {
-      const graph = buildVaultGraph(opts.ctx)
-      const body = JSON.stringify(graph)
-      const etag = etagOf(body)
+      const { body, etag } = buildVaultGraphSerialized(opts.ctx)
       const etagHeader = `"${etag}"`
       const inm = req.headers['if-none-match']
       if (etagMatchesHeader(typeof inm === 'string' ? inm : undefined, etag)) {
@@ -563,7 +687,14 @@ export async function handleWebRequest(
     let headersWritten = false
     const unsubscribe = opts.hub.subscribe({
       send(event: string, data: unknown) {
-        if (closed || res.destroyed || res.writableEnded) return
+        if (closed || res.destroyed || res.writableEnded) {
+          throw new Error('SSE client closed')
+        }
+        if (res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
+          closed = true
+          res.destroy()
+          throw new Error('SSE client backpressure exceeded')
+        }
         if (!headersWritten) {
           headersWritten = true
           res.writeHead(200, {
@@ -586,7 +717,9 @@ export async function handleWebRequest(
     })
 
     if (!unsubscribe) {
-      sendJson(res, 503, { error: 'SSE 并发连接数已达上限' }, false)
+      if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+        sendJson(res, 503, { error: 'SSE 并发连接数已达上限' }, false)
+      }
       return true
     }
 

@@ -3,7 +3,12 @@ import { test } from 'node:test'
 import {
   createLatestRequestGuard,
   createNoteNavigationGate,
+  fetchGraph,
+  fetchNote,
+  fetchNotes,
+  isAbortError,
   safeDecodeHash,
+  searchVault,
 } from '../web/src/api.ts'
 import { VaultSyncClient, type SyncEventSourceLike, type SyncStatus } from '../web/src/sync.ts'
 
@@ -82,8 +87,8 @@ test('VaultSyncClient 在心跳超时时自动降级为轮询，收到 ping 后�
 
   const client = new VaultSyncClient({
     createEventSource: () => es,
-    heartbeatTimeoutMs: 55,
-    pollIntervalMs: 25,
+    heartbeatTimeoutMs: 80,
+    pollIntervalMs: 30,
     onStatusChange: (s) => statuses.push(s),
     onChange: () => {},
     onPollTick: () => {
@@ -98,7 +103,7 @@ test('VaultSyncClient 在心跳超时时自动降级为轮询，收到 ping 后�
     assert.equal(client.getStatus(), 'live')
 
     // 超过 heartbeatTimeoutMs 无事件，进入 polling 并产生轮询 tick
-    await wait(120)
+    await wait(160)
     assert.equal(client.getStatus(), 'polling')
     assert.ok(pollTicks >= 1, `应已触发降级轮询，实际 pollTicks=${pollTicks}`)
 
@@ -106,8 +111,125 @@ test('VaultSyncClient 在心跳超时时自动降级为轮询，收到 ping 后�
     es.emit('ping', { ts: 2 })
     assert.equal(client.getStatus(), 'live')
     const ticksAfterRecover = pollTicks
-    await wait(40)
+    await wait(50)
     assert.equal(pollTicks, ticksAfterRecover)
+  } finally {
+    client.stop()
+  }
+})
+
+test('VaultSyncClient 在 onerror 后清理看门狗，不再被过期看门狗误覆写为 polling', async () => {
+  const es = new FakeEventSource()
+  const statuses: SyncStatus[] = []
+  const client = new VaultSyncClient({
+    createEventSource: () => es,
+    heartbeatTimeoutMs: 50,
+    pollIntervalMs: 40,
+    onStatusChange: (s) => statuses.push(s),
+    onChange: () => {},
+    onPollTick: () => {},
+    onReconnect: () => {},
+  })
+
+  try {
+    client.start()
+    es.emit('ready', { ts: 1 })
+    es.triggerError()
+    assert.equal(client.getStatus(), 'reconnecting')
+    await wait(90)
+    assert.equal(client.getStatus(), 'reconnecting', 'onerror 后不得被旧看门狗覆写为 polling')
+    assert.ok(!statuses.includes('polling'))
+  } finally {
+    client.stop()
+  }
+})
+
+test('VaultSyncClient 降级轮询异步串行防重入，连续失败按指数退避', async () => {
+  const es = new FakeEventSource()
+  let concurrent = 0
+  let maxConcurrent = 0
+  let calls = 0
+  const callTimes: number[] = []
+  let failOnce = true
+
+  const client = new VaultSyncClient({
+    createEventSource: () => es,
+    heartbeatTimeoutMs: 5000,
+    pollIntervalMs: 25,
+    maxPollIntervalMs: 120,
+    onStatusChange: () => {},
+    onChange: () => {},
+    onPollTick: async () => {
+      calls++
+      callTimes.push(Date.now())
+      concurrent++
+      maxConcurrent = Math.max(maxConcurrent, concurrent)
+      await wait(45)
+      concurrent--
+      if (failOnce) {
+        failOnce = false
+        throw new Error('transient network error')
+      }
+    },
+    onReconnect: () => {},
+  })
+
+  try {
+    client.start()
+    es.triggerError()
+    await wait(240)
+    assert.equal(maxConcurrent, 1, '上一轮异步轮询未完成前绝不重入')
+    assert.ok(calls >= 2)
+    // 第 1 次失败后，下一次间隔应退避到 >= 45ms（含执行耗时，两次起始间隔 >= 85ms）
+    assert.ok(
+      callTimes[1] - callTimes[0] >= 75,
+      `失败后应退避，实际间隔 ${callTimes[1] - callTimes[0]}ms`,
+    )
+  } finally {
+    client.stop()
+  }
+})
+
+test('VaultSyncClient 降级轮询 stop+start 与在途异步 tick 重叠后不永久停摆', async () => {
+  const es = new FakeEventSource()
+  let calls = 0
+  let resolveFirst: (() => void) | null = null
+
+  const client = new VaultSyncClient({
+    createEventSource: () => es,
+    heartbeatTimeoutMs: 5000,
+    pollIntervalMs: 20,
+    onStatusChange: () => {},
+    onChange: () => {},
+    onPollTick: async () => {
+      calls++
+      if (calls === 1) {
+        await new Promise<void>((r) => {
+          resolveFirst = r
+        })
+      }
+    },
+    onReconnect: () => {},
+  })
+
+  try {
+    client.start()
+    // epoch 1：开始第 1 次异步轮询并挂起
+    es.triggerError()
+    await wait(40)
+    assert.equal(calls, 1)
+    assert.ok(resolveFirst)
+
+    // 在第 1 次尚未结束时恢复 live（stop）再断连（start 新 epoch），并等新 epoch 定时器越过一次
+    es.emit('ping', { ts: 2 })
+    es.triggerError()
+    await wait(40)
+    assert.equal(calls, 1, '第 1 次仍在飞时不得并发重入')
+
+    // 释放第 1 次，必须自动续上新 epoch 调度，不能永久停摆
+    ;(resolveFirst as () => void)()
+    await wait(70)
+    assert.ok(calls >= 2, `释放旧 tick 后必须继续轮询，实际 calls=${calls}`)
   } finally {
     client.stop()
   }
@@ -220,4 +342,68 @@ test('safeDecodeHash 对合法编码正常解码，对非法百分号序列降�
   assert.equal(safeDecodeHash('#%E9%85%8D%E7%BD%AE'), '配置')
   assert.equal(safeDecodeHash('#100%'), '100%')
   assert.equal(safeDecodeHash(''), undefined)
+})
+
+test('api.ts fetch* 正确处理 200/304/404/非字符串错误并透传 AbortSignal', async () => {
+  const prevFetch = globalThis.fetch
+  const seenSignals: Array<AbortSignal | null | undefined> = []
+  try {
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      seenSignals.push(init?.signal)
+      const url = String(input)
+      if (url === '/api/notes') {
+        return new Response(
+          JSON.stringify({ notes: [{ path: 'a.md', bytes: 10, mtime: '2026-01-01T00:00:00Z' }] }),
+          {
+            status: 200,
+          },
+        )
+      }
+      if (url.startsWith('/api/note?path=304')) return new Response(null, { status: 304 })
+      if (url.startsWith('/api/note?path=404')) return new Response(null, { status: 404 })
+      if (url.startsWith('/api/note?path=500')) {
+        return new Response(JSON.stringify({ error: { code: -32603 } }), { status: 500 })
+      }
+      if (url === '/api/graph') {
+        if ((init?.headers as Record<string, string>)?.['If-None-Match'] === '"etag1"') {
+          return new Response(null, { status: 304 })
+        }
+        return new Response(JSON.stringify({ nodes: [], edges: [] }), {
+          status: 200,
+          headers: { etag: 'W/"etag1"' },
+        })
+      }
+      if (url.startsWith('/api/search?')) {
+        return new Response(JSON.stringify({ hits: [{ path: 'a.md', line: 1, text: 'hi' }] }), {
+          status: 200,
+        })
+      }
+      return new Response(null, { status: 404 })
+    }) as typeof fetch
+
+    const ac = new AbortController()
+    const notes = await fetchNotes(ac.signal)
+    assert.equal(notes.length, 1)
+    assert.deepEqual(await fetchNote('304', 'e1', ac.signal), { status: 'not-modified' })
+    assert.deepEqual(await fetchNote('404', undefined, ac.signal), { status: 'not-found' })
+    await assert.rejects(() => fetchNote('500'), /读取笔记失败 \(500\)/)
+
+    const g1 = await fetchGraph(undefined, ac.signal)
+    assert.equal(g1.status, 'ok')
+    if (g1.status === 'ok') assert.equal(g1.etag, 'etag1')
+    assert.deepEqual(await fetchGraph('etag1', ac.signal), { status: 'not-modified' })
+
+    const hits = await searchVault({
+      query: 'hi',
+      mode: 'content',
+      ignoreCase: true,
+      signal: ac.signal,
+    })
+    assert.equal(hits.length, 1)
+    assert.ok(seenSignals.every((s) => s === undefined || s === ac.signal))
+    assert.equal(isAbortError(new DOMException('aborted', 'AbortError')), true)
+    assert.equal(isAbortError(new Error('other')), false)
+  } finally {
+    globalThis.fetch = prevFetch
+  }
 })

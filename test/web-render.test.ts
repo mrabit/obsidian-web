@@ -4,6 +4,7 @@ import createDOMPurify from 'dompurify'
 import { JSDOM } from 'jsdom'
 import {
   SANITIZE_CONFIG,
+  createHtmlSanitizer,
   renderMarkdown,
   resolveWikiTarget,
   slugifyHeading,
@@ -14,7 +15,7 @@ import { ancestorFolders, buildNoteTree, filterQuickSwitch } from '../web/src/tr
 const { window: testWindow } = new JSDOM('<!doctype html><html><body></body></html>')
 const purify = createDOMPurify(testWindow as unknown as Parameters<typeof createDOMPurify>[0])
 assert.equal(purify.isSupported, true, 'DOMPurify 必须在测试 DOM 环境中真正生效')
-const testSanitize = (html: string): string => purify.sanitize(html, SANITIZE_CONFIG)
+const testSanitize = createHtmlSanitizer(purify)
 
 test('stripFrontmatter 剥离标准 YAML frontmatter 且不影响正文中的 --- 分割线', () => {
   const input = '---\ntitle: 测试\ntags:\n  - ops\n---\n\n# 标题\n\n---\n\n正文\n'
@@ -440,4 +441,34 @@ test('renderMarkdown 在 <code> 与链接内部不生成嵌套双链，保留可
   assert.doesNotMatch(html, /file:\/\/\//)
   assert.match(html, /危险图/)
   assert.match(html, /本地协议/)
+})
+
+test('createHtmlSanitizer 封堵原始 HTML 外链 Referer、data: 图片与交互表单，保留任务列表 checkbox', () => {
+  const md = [
+    '- [x] 已完成任务',
+    '',
+    '<a href="https://evil.example" target="_blank">原始外链</a>',
+    '<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" alt="svg">',
+    '<form action="https://phish.example"><input type="text" name="pwd"><textarea></textarea></form>',
+  ].join('\n')
+
+  const { html } = renderMarkdown(md, { notePaths: [], sanitize: testSanitize })
+  const dom = new JSDOM(`<div id="x">${html}</div>`)
+  const doc = dom.window.document
+
+  const link = doc.querySelector<HTMLAnchorElement>('#x a[href="https://evil.example"]')
+  assert.ok(link)
+  assert.equal(link.getAttribute('rel'), 'noopener noreferrer')
+
+  const img = doc.querySelector<HTMLImageElement>('#x img')
+  assert.equal(img?.getAttribute('src'), null, '原始 HTML data: 图片 src 必须被剥离')
+
+  assert.equal(doc.querySelector('#x form'), null, '禁止渲染 <form>')
+  assert.equal(doc.querySelector('#x textarea'), null, '禁止渲染 <textarea>')
+  assert.equal(doc.querySelector('#x input[type="text"]'), null, '禁止渲染非 checkbox 输入框')
+
+  const checkbox = doc.querySelector<HTMLInputElement>('#x input[type="checkbox"]')
+  assert.ok(checkbox, 'GFM 任务列表 checkbox 必须保留')
+  assert.equal(checkbox.hasAttribute('disabled'), true)
+  assert.ok(SANITIZE_CONFIG.FORBID_TAGS.includes('form'))
 })

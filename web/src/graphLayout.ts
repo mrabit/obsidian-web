@@ -447,30 +447,31 @@ export class ForceSimulation {
       nextEdges.push({ source, target, kind: e.kind })
     }
 
-    // 热更新时新增的节点，如果有已定位的邻居，则放在邻居中心附近，过渡更柔和
+    // 热更新时新增的节点，如果有已定位的邻居，则放在邻居中心附近，过渡更柔和（单趟遍历边降为 O(E)）
     if (preserve && prevById.size > 0) {
+      const accum = new Map<SimNode, { sumX: number; sumY: number; count: number }>()
+      const addNeighbor = (node: SimNode, nx: number, ny: number): void => {
+        if (prevById.has(node.id) || node.id === this.centerId) return
+        const entry = accum.get(node)
+        if (entry) {
+          entry.sumX += nx
+          entry.sumY += ny
+          entry.count += 1
+        } else {
+          accum.set(node, { sumX: nx, sumY: ny, count: 1 })
+        }
+      }
+      for (const e of nextEdges) {
+        if (prevById.has(e.target.id)) addNeighbor(e.source, e.target.x, e.target.y)
+        if (prevById.has(e.source.id)) addNeighbor(e.target, e.source.x, e.source.y)
+      }
       for (let i = 0; i < nextNodes.length; i += 1) {
         const n = nextNodes[i]
-        if (prevById.has(n.id) || n.id === this.centerId) continue
-        let sumX = 0
-        let sumY = 0
-        let count = 0
-        for (const e of nextEdges) {
-          if (e.source === n && prevById.has(e.target.id)) {
-            sumX += e.target.x
-            sumY += e.target.y
-            count += 1
-          } else if (e.target === n && prevById.has(e.source.id)) {
-            sumX += e.source.x
-            sumY += e.source.y
-            count += 1
-          }
-        }
-        if (count > 0) {
-          const angle = i * GOLDEN_ANGLE
-          n.x = sumX / count + Math.cos(angle) * 24
-          n.y = sumY / count + Math.sin(angle) * 24
-        }
+        const stats = accum.get(n)
+        if (!stats) continue
+        const angle = i * GOLDEN_ANGLE
+        n.x = stats.sumX / stats.count + Math.cos(angle) * 24
+        n.y = stats.sumY / stats.count + Math.sin(angle) * 24
       }
     }
 

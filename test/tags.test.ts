@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict'
-import { statSync, utimesSync } from 'node:fs'
-import { test } from 'node:test'
-import { buildTagIndex, collectNoteTags, expandTagPaths } from '../src/tags.ts'
+import { mkdirSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, test } from 'node:test'
+import { buildTagIndex, collectNoteTags, expandTagPaths, resetTagIndexCache } from '../src/tags.ts'
 import { makeSandbox } from './helpers.ts'
+
+afterEach(() => {
+  resetTagIndexCache()
+})
 
 function ctxOf(sb: ReturnType<typeof makeSandbox>) {
   return { root: sb.vault, snapshots: sb.snapshots }
@@ -315,13 +320,17 @@ test('collectNoteTags 不把图片 alt 文字里的 #tag 当标签（与前端�
 test('buildTagIndex 覆盖超过 10000 篇的 vault（不能在 10000 处静默截断）', () => {
   const sb = makeSandbox()
   try {
-    // 用最少的 IO 造出边界：10001 篇
-    for (let i = 0; i < 10_001; i++) sb.write(`n/${String(i).padStart(5, '0')}.md`, '#t\n')
+    const dir = join(sb.vault, 'n')
+    mkdirSync(dir, { recursive: true })
+    for (let i = 0; i < 10_001; i++) {
+      writeFileSync(join(dir, `${String(i).padStart(5, '0')}.md`), '#t\n', 'utf8')
+    }
     const index = buildTagIndex(ctxOf(sb))
     const entry = index.find((t) => t.tag === 't')
     assert.ok(entry, '应有 tag t')
     assert.equal(entry.count, 10_001, '全部笔记都必须被索引，不能停在 10000')
   } finally {
+    resetTagIndexCache()
     sb.cleanup()
   }
 })

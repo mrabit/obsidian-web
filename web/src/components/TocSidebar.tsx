@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react'
+import { memo, useCallback, useMemo, useState } from 'react'
 import type { VaultGraphPayload } from '../api.ts'
 import { collectGraphGroups, extractLocalSubgraph, type FilteredGraphNode } from '../graphLayout.ts'
 import type { RenderedHeading } from '../markdown.ts'
@@ -36,9 +36,10 @@ export interface TocSidebarProps {
   onOpenNote?: (path: string) => void
   onOpenTag?: (tag: string) => void
   onOpenGlobalGraph?: () => void
+  onLocalExpandedChange?: (expanded: boolean) => void
 }
 
-export function TocSidebar({
+export const TocSidebar = memo(function TocSidebar({
   collapsed,
   headings,
   activeHeadingId,
@@ -51,6 +52,7 @@ export function TocSidebar({
   onOpenNote,
   onOpenTag,
   onOpenGlobalGraph,
+  onLocalExpandedChange,
 }: TocSidebarProps) {
   const [localExpanded, setLocalExpanded] = useState(true)
   const [depth, setDepth] = useState<1 | 2>(1)
@@ -105,6 +107,7 @@ export function TocSidebar({
       id="sidebar-right"
       className={`sidebar sidebar-right${collapsed ? ' is-collapsed' : ''}`}
       aria-label="局部图谱与文章大纲"
+      inert={collapsed || undefined}
     >
       {showLocalSection ? (
         <section id="local-graph-panel" className="local-graph-section" aria-label="局部关系图谱">
@@ -113,7 +116,11 @@ export function TocSidebar({
               type="button"
               className="local-graph-toggle"
               aria-expanded={localExpanded}
-              onClick={() => setLocalExpanded((v) => !v)}
+              onClick={() => {
+                const next = !localExpanded
+                setLocalExpanded(next)
+                onLocalExpandedChange?.(next)
+              }}
             >
               <span className="local-graph-chevron" aria-hidden="true">
                 {localExpanded ? '▾' : '▸'}
@@ -225,4 +232,4 @@ export function TocSidebar({
       </nav>
     </aside>
   )
-}
+})

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createNotePathIndex } from '../../src/note-links.ts'
 import { normalizeTagQuery } from '../../src/tag-syntax.ts'
 import {
   buildGraphUrl,
@@ -12,6 +13,7 @@ import {
   fetchNote,
   fetchNotes,
   fetchTags,
+  isAbortError,
   safeDecodeHash,
   type BacklinkItem,
   type NoteListItem,
@@ -31,7 +33,7 @@ import {
   type FrontmatterHighlight,
 } from './searchHighlight.ts'
 import { VaultSyncClient, type SyncStatus } from './sync.ts'
-import { ancestorFolders, buildNoteTree, type TreeNode } from './tree.ts'
+import { ancestorFolders } from './tree.ts'
 
 const THEME_KEY = 'obsidian-preview-theme'
 const EXPANDED_KEY = 'obsidian-preview-expanded'
@@ -100,14 +102,9 @@ function saveExpandedFolders(set: Set<string>): void {
   }
 }
 
-function collectAllFolderPaths(tree: TreeNode[], acc: string[] = []): string[] {
-  for (const node of tree) {
-    if (node.type === 'folder') {
-      acc.push(node.path)
-      collectAllFolderPaths(node.children, acc)
-    }
-  }
-  return acc
+function preferredScrollBehavior(instant?: boolean): ScrollBehavior {
+  if (instant || matchesMedia('(prefers-reduced-motion: reduce)')) return 'auto'
+  return 'smooth'
 }
 
 function syncNoteUrl(path: string, headingId?: string, tag?: string | null): void {
@@ -188,10 +185,14 @@ export function App() {
   const [graphError, setGraphError] = useState<string | null>(null)
   const hasGraphRef = useRef(false)
   const graphEtagRef = useRef<string | undefined>(undefined)
+  const graphStaleRef = useRef(true)
+  const [localGraphExpanded, setLocalGraphExpanded] = useState(true)
   const [frontmatterHighlight, setFrontmatterHighlight] = useState<FrontmatterHighlight | null>(
     null,
   )
   const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null)
+  const activeHeadingIdRef = useRef<string | null>(null)
+  activeHeadingIdRef.current = activeHeadingId
 
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('reconnecting')
   const [syncTime, setSyncTime] = useState('')
@@ -199,11 +200,19 @@ export function App() {
 
   const readerScrollRef = useRef<HTMLElement | null>(null)
   const articleContentRef = useRef<HTMLDivElement | null>(null)
+  const headingElsRef = useRef<Array<{ id: string; el: HTMLElement }>>([])
+  const tocRafRef = useRef<number | null>(null)
   const navGateRef = useRef(createNoteNavigationGate())
   const listGuardRef = useRef(createLatestRequestGuard())
   const tagGuardRef = useRef(createLatestRequestGuard())
   const backlinkGuardRef = useRef(createLatestRequestGuard())
   const graphGuardRef = useRef(createLatestRequestGuard())
+  const abortsRef = useRef<{
+    userNote: AbortController | null
+    bgNote: AbortController | null
+    backlink: AbortController | null
+    graph: AbortController | null
+  }>({ userNote: null, bgNote: null, backlink: null, graph: null })
   const lastPathSigRef = useRef('')
   const lastListSigRef = useRef('')
   const currentPathRef = useRef<string | null>(null)
@@ -224,14 +233,18 @@ export function App() {
     }
   }, [theme])
 
+  // 缓存全库路径索引：仅 notePaths 集合变化时重建，避免每次切笔记重复排序全库路径
+  const notePathIndex = useMemo(() => createNotePathIndex(notePaths), [notePaths])
+
   // 仅当正文内容或路径集合变化时重新渲染 Markdown（路径变更自动更新 [[双链]] 可解析状态）
   const rendered = useMemo(() => {
     if (!notePayload) return { html: '', headings: [] }
     return renderMarkdown(notePayload.content ?? '', {
       notePaths,
+      noteIndex: notePathIndex,
       currentPath: notePayload.path,
     })
-  }, [notePayload, notePaths])
+  }, [notePayload, notePaths, notePathIndex])
 
   const findHeadingInArticle = useCallback((id: string): HTMLElement | null => {
     const container = articleContentRef.current
@@ -246,9 +259,19 @@ export function App() {
     return null
   }, [])
 
+  // 仅在渲染 HTML / 标题变更时缓存标题 DOM 引用，滚屏时不再反复 querySelector
+  useLayoutEffect(() => {
+    const els: Array<{ id: string; el: HTMLElement }> = []
+    for (const h of rendered.headings) {
+      const el = findHeadingInArticle(h.id)
+      if (el) els.push({ id: h.id, el })
+    }
+    headingElsRef.current = els
+  }, [rendered.html, rendered.headings, findHeadingInArticle])
+
   const updateTocActive = useCallback(() => {
-    const headings = rendered.headings
-    if (headings.length === 0) {
+    const headingEls = headingElsRef.current
+    if (rendered.headings.length === 0 || headingEls.length === 0) {
       setActiveHeadingId(null)
       return
     }
@@ -257,10 +280,12 @@ export function App() {
     const readerTop = reader.getBoundingClientRect().top
 
     const visibleHeadings: Array<{ id: string; relTop: number }> = []
-    for (const h of headings) {
-      const el = findHeadingInArticle(h.id)
-      if (!el || el.getClientRects().length === 0) continue
-      visibleHeadings.push({ id: h.id, relTop: el.getBoundingClientRect().top - readerTop })
+    for (const item of headingEls) {
+      if (!item.el.isConnected || item.el.getClientRects().length === 0) continue
+      visibleHeadings.push({
+        id: item.id,
+        relTop: item.el.getBoundingClientRect().top - readerTop,
+      })
     }
     if (visibleHeadings.length === 0) return
 
@@ -279,12 +304,34 @@ export function App() {
       }
     }
     setActiveHeadingId((prev) => (prev === nextActive ? prev : nextActive))
-  }, [rendered.headings, findHeadingInArticle])
+  }, [rendered.headings])
 
   const updateTocActiveRef = useRef(updateTocActive)
   useLayoutEffect(() => {
     updateTocActiveRef.current = updateTocActive
   }, [updateTocActive])
+
+  // 阅读区滚动按 rAF 合帧节流，避免高频 scroll 造成主线程抖动
+  const handleReaderScroll = useCallback(() => {
+    if (tocRafRef.current !== null) return
+    if (typeof requestAnimationFrame !== 'function') {
+      updateTocActiveRef.current()
+      return
+    }
+    tocRafRef.current = requestAnimationFrame(() => {
+      tocRafRef.current = null
+      updateTocActiveRef.current()
+    })
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (tocRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(tocRafRef.current)
+      }
+      tocRafRef.current = null
+    }
+  }, [])
 
   // 大纲变更时单独同步当前活跃标题，不触发旧 scrollAction 劫持用户滚动条
   useLayoutEffect(() => {
@@ -297,7 +344,7 @@ export function App() {
     lastHandledScrollSeqRef.current = scrollAction.seq
     const reader = readerScrollRef.current
     if (!reader) return
-    const behavior: ScrollBehavior = scrollAction.instant ? 'auto' : 'smooth'
+    const behavior = preferredScrollBehavior(scrollAction.instant)
 
     if (scrollAction.preserveScroll !== undefined) {
       reader.scrollTop = scrollAction.preserveScroll
@@ -397,40 +444,54 @@ export function App() {
     }
   }, [])
 
-  /** 关系图谱增量刷新（带 If-None-Match 304 跳过无变化重绘） */
-  const refreshGraph = useCallback(async (opts: { background?: boolean } = {}): Promise<void> => {
-    const token = graphGuardRef.current.next()
-    try {
-      const res = await fetchGraph(graphEtagRef.current)
-      if (!graphGuardRef.current.isCurrent(token)) return
-      if (res.status === 'not-modified') {
+  /** 关系图谱增量刷新（带 If-None-Match 304 跳过无变化重绘，并发新请求中止旧请求） */
+  const refreshGraph = useCallback(
+    async (opts: { background?: boolean } = {}): Promise<boolean> => {
+      const token = graphGuardRef.current.next()
+      abortsRef.current.graph?.abort()
+      const ac = new AbortController()
+      abortsRef.current.graph = ac
+      try {
+        const res = await fetchGraph(graphEtagRef.current, ac.signal)
+        if (!graphGuardRef.current.isCurrent(token)) return true
+        graphStaleRef.current = false
+        if (res.status === 'not-modified') {
+          setGraphError(null)
+          return true
+        }
+        graphEtagRef.current = res.etag ?? undefined
+        hasGraphRef.current = true
+        setGraph(res.graph)
         setGraphError(null)
-        return
+        return true
+      } catch (err) {
+        if (isAbortError(err) || !graphGuardRef.current.isCurrent(token)) return true
+        // 刷新失败保留脏标记，确保用户后续重开或展开图谱时自动重试
+        graphStaleRef.current = true
+        console.error('[obsidian-preview] load graph failed:', err)
+        if (opts.background && hasGraphRef.current) return false
+        setGraphError(err instanceof Error ? err.message : '加载关系图谱失败')
+        return false
       }
-      graphEtagRef.current = res.etag ?? undefined
-      hasGraphRef.current = true
-      setGraph(res.graph)
-      setGraphError(null)
-    } catch (err) {
-      console.error('[obsidian-preview] load graph failed:', err)
-      if (!graphGuardRef.current.isCurrent(token)) return
-      if (opts.background && hasGraphRef.current) return
-      setGraphError(err instanceof Error ? err.message : '加载关系图谱失败')
-    }
-  }, [])
+    },
+    [],
+  )
 
-  /** 反链随笔记加载与变更事件刷新；服务端有按文件缓存，后台偶发失败保留旧数据 */
+  /** 反链随笔记加载与变更事件刷新；切页时中止在途旧请求，后台偶发失败保留旧数据 */
   const refreshBacklinks = useCallback(
     async (path: string, opts: { background?: boolean } = {}): Promise<void> => {
       const token = backlinkGuardRef.current.next()
+      abortsRef.current.backlink?.abort()
+      const ac = new AbortController()
+      abortsRef.current.backlink = ac
       try {
-        const next = await fetchBacklinks(path)
+        const next = await fetchBacklinks(path, ac.signal)
         if (!backlinkGuardRef.current.isCurrent(token)) return
         backlinksLoadedPathRef.current = path
         setBacklinks(next)
         setBacklinksError(null)
       } catch (err) {
-        if (!backlinkGuardRef.current.isCurrent(token)) return
+        if (isAbortError(err) || !backlinkGuardRef.current.isCurrent(token)) return
         console.error('[obsidian-preview] load backlinks failed:', err)
         if (opts.background && backlinksLoadedPathRef.current === path) return
         setBacklinksError(err instanceof Error ? err.message : '加载反向链接失败')
@@ -440,31 +501,42 @@ export function App() {
   )
 
   const openNote = useCallback(
-    async (path: string, opts: OpenNoteOptions = {}) => {
+    async (path: string, opts: OpenNoteOptions = {}): Promise<boolean> => {
       const source = opts.source ?? 'user'
       const ticket =
         source === 'background'
           ? navGateRef.current.beginBackgroundRefresh(path)
           : navGateRef.current.beginUserNavigation(path)
-      if (!ticket) return
+      if (!ticket) return true
+
+      const aborts = abortsRef.current
+      if (source === 'background') {
+        aborts.bgNote?.abort()
+      } else {
+        aborts.userNote?.abort()
+        aborts.bgNote?.abort()
+      }
+      const ac = new AbortController()
+      if (source === 'background') aborts.bgNote = ac
+      else aborts.userNote = ac
 
       const sameNote = currentPathRef.current === path
       const etagToSend =
         opts.useEtag && sameNote && currentEtagRef.current ? currentEtagRef.current : undefined
 
       try {
-        const result = await fetchNote(path, etagToSend)
-        if (!navGateRef.current.canCommit(ticket)) return
+        const result = await fetchNote(path, etagToSend, ac.signal)
+        if (!navGateRef.current.canCommit(ticket)) return true
 
         if (result.status === 'not-modified') {
           if (source === 'user') navGateRef.current.markLoaded(path, ticket)
           if (opts.headingId) {
             findHeadingInArticle(opts.headingId)?.scrollIntoView({
-              behavior: 'smooth',
+              behavior: preferredScrollBehavior(),
               block: 'start',
             })
           }
-          return
+          return true
         }
 
         if (result.status === 'not-found') {
@@ -492,7 +564,7 @@ export function App() {
             }
             syncNoteUrl(path, undefined, opts.preserveTag ? undefined : null)
           }
-          return
+          return true
         }
 
         const note = result.note
@@ -592,7 +664,9 @@ export function App() {
           }
         }
         setSyncTime(formatTime(new Date()))
+        return true
       } catch (err) {
+        if (isAbortError(err)) return true
         if (source === 'user' && navGateRef.current.canCommit(ticket)) {
           navGateRef.current.rollbackUserNavigation(ticket)
           // 仅当前最新导航失败时展示可重试错误态，避免晚到的过期请求污染新切开的笔记
@@ -600,6 +674,7 @@ export function App() {
           setNoteError(err instanceof Error ? err.message : '读取笔记失败')
         }
         console.error('[obsidian-preview] load note failed:', err)
+        return false
       }
     },
     [findHeadingInArticle, refreshBacklinks],
@@ -614,29 +689,32 @@ export function App() {
 
   // 标签独立刷新：笔记内容（非结构性）变更也要重取，否则改 frontmatter/tags 或正文 #tag
   // 后左栏标签面板不会更新。用独立的 guard，避免与笔记列表刷新互相作废。
-  const refreshTags = useCallback(async (): Promise<void> => {
+  const refreshTags = useCallback(async (): Promise<boolean> => {
     const token = tagGuardRef.current.next()
     try {
       const nextTags = await fetchTags()
-      if (!tagGuardRef.current.isCurrent(token)) return
+      if (!tagGuardRef.current.isCurrent(token)) return true
       setTags(nextTags)
       hasTagsRef.current = true
       setTagsLoaded(true)
       setTagsError(null)
+      return true
     } catch (err) {
       console.error('[obsidian-preview] load tags failed:', err)
       // 过期请求的失败不能覆盖新请求的结果
-      if (!tagGuardRef.current.isCurrent(token)) return
+      if (!tagGuardRef.current.isCurrent(token)) return true
       setTagsLoaded(true)
       // 已有数据时，后台刷新的瞬时失败只记日志，不要把用户正在看的标签面板换成错误页
       setTagsError((prev) => {
         if (hasTagsRef.current) return null
         return prev ?? (err instanceof Error ? err.message : '加载标签失败')
       })
+      return false
     }
   }, [])
 
   const refreshNotesList = useCallback(async (): Promise<{
+    ok: boolean
     pathsChanged: boolean
     metaChanged: boolean
   }> => {
@@ -644,7 +722,7 @@ export function App() {
     try {
       const nextNotes = await fetchNotes()
       if (!listGuardRef.current.isCurrent(token)) {
-        return { pathsChanged: false, metaChanged: false }
+        return { ok: true, pathsChanged: false, metaChanged: false }
       }
       const nextPathSig = nextNotes.map((n) => n.path).join('\0')
       const nextListSig = nextNotes.map((n) => `${n.path}\0${n.bytes}\0${n.mtime}`).join('\n')
@@ -653,7 +731,7 @@ export function App() {
       hasNotesRef.current = true
       setNotesError(null)
       if (!pathsChanged && !metaChanged) {
-        return { pathsChanged: false, metaChanged: false }
+        return { ok: true, pathsChanged: false, metaChanged: false }
       }
       lastPathSigRef.current = nextPathSig
       lastListSigRef.current = nextListSig
@@ -662,19 +740,38 @@ export function App() {
       if (pathsChanged) {
         setNotePaths(nextNotes.map((n) => n.path))
       }
-      return { pathsChanged, metaChanged }
+      return { ok: true, pathsChanged, metaChanged }
     } catch (err) {
       console.error('[obsidian-preview] load notes list failed:', err)
       // 过期请求的失败不能覆盖新请求的结果；已有数据时后台刷新失败也只记日志
       if (!listGuardRef.current.isCurrent(token)) {
-        return { pathsChanged: false, metaChanged: false }
+        return { ok: true, pathsChanged: false, metaChanged: false }
       }
       if (!hasNotesRef.current) {
         setNotesError(err instanceof Error ? err.message : '加载笔记列表失败')
       }
-      return { pathsChanged: false, metaChanged: false }
+      return { ok: false, pathsChanged: false, metaChanged: false }
     }
   }, [])
+
+  const effectiveLeftCollapsed = isMobile ? mobileDrawer !== 'left' : leftCollapsed
+  const defaultRightCollapsed = isTablet
+  const rightCollapsed = rightCollapsedOverride ?? defaultRightCollapsed
+  // 全局图谱视图下无大纲与局部图谱，自动收起右栏把完整画布空间还给图谱
+  const effectiveRightCollapsed =
+    viewMode === 'graph' ? true : isMobile ? mobileDrawer !== 'right' : rightCollapsed
+
+  // 仅当全局图谱或右侧局部图谱可见时才拉取/实时刷新 /api/graph，其余场景标脏延迟按需拉取
+  const isGraphVisible =
+    viewMode === 'graph' || (viewMode === 'note' && !effectiveRightCollapsed && localGraphExpanded)
+  const isGraphVisibleRef = useRef(isGraphVisible)
+  isGraphVisibleRef.current = isGraphVisible
+
+  useEffect(() => {
+    if (isGraphVisible && (!hasGraphRef.current || graphStaleRef.current)) {
+      void refreshGraph({ background: hasGraphRef.current })
+    }
+  }, [isGraphVisible, refreshGraph])
 
   const handleBackgroundSync = useCallback(
     async (opts: {
@@ -682,31 +779,46 @@ export function App() {
       refreshNote: boolean
       refreshTags?: boolean
       refreshGraph?: boolean
+      throwOnFailure?: boolean
       ts?: number
     }) => {
+      const tasks: Promise<boolean>[] = []
       if (opts.refreshTags) {
-        void refreshTags()
+        tasks.push(refreshTags())
       }
       if (opts.refreshGraph) {
-        void refreshGraph({ background: true })
+        if (isGraphVisibleRef.current) {
+          tasks.push(refreshGraph({ background: true }))
+        } else {
+          // 标脏的同时作废在途的旧图谱请求，防止变更前的旧响应回来误清 graphStaleRef
+          abortsRef.current.graph?.abort()
+          graphGuardRef.current.next()
+          graphStaleRef.current = true
+        }
       }
       if (opts.refreshList) {
-        await refreshNotesList()
+        tasks.push(refreshNotesList().then((r) => r.ok))
       }
       const targetPath = navGateRef.current.getDesiredPath()
       if (opts.refreshNote && targetPath && targetPath === navGateRef.current.getLoadedPath()) {
-        await openNote(targetPath, {
-          source: 'background',
-          preserveScroll: true,
-          useEtag: true,
-          skipBacklinksRefresh: Boolean(opts.refreshTags),
-        })
+        tasks.push(
+          openNote(targetPath, {
+            source: 'background',
+            preserveScroll: true,
+            useEtag: true,
+            skipBacklinksRefresh: Boolean(opts.refreshTags),
+          }),
+        )
+      }
+      const results = await Promise.all(tasks)
+      if (opts.throwOnFailure && results.length > 0 && results.every((ok) => !ok)) {
+        throw new Error('background sync failed')
       }
       // 任何笔记的链接改动都可能影响当前笔记的反链；仅在仍停留在已加载笔记且未删除时刷一次
       if (opts.refreshTags) {
         const loaded = navGateRef.current.getLoadedPath()
         if (loaded && loaded === navGateRef.current.getDesiredPath() && currentEtagRef.current) {
-          void refreshBacklinks(loaded, { background: true })
+          await refreshBacklinks(loaded, { background: true })
         }
       }
       if (opts.ts !== undefined) {
@@ -775,34 +887,34 @@ export function App() {
           refreshGraph: true,
         })
       },
-      onPollTick: () => {
-        void handleBackgroundSync({
+      onPollTick: () =>
+        handleBackgroundSync({
           refreshList: true,
           refreshNote: true,
           refreshTags: true,
           refreshGraph: true,
-        })
-      },
+          throwOnFailure: true,
+        }),
     })
 
-    let cancelled = false
-    // 标签与图谱均不阻塞首屏：并行发起，笔记列表就绪后立即打开目标视图
+    // 并行启动：笔记列表、标签、目标视图（深链笔记/图谱）与 SSE 同时发出，消除首屏串行瀑布
     void refreshTags()
-    void refreshGraph()
-    void refreshNotesList().then(() => {
-      if (cancelled) return
-      syncFromLocation()
-      syncClient.start()
-    })
+    void refreshNotesList()
+    syncFromLocation()
+    syncClient.start()
 
+    const aborts = abortsRef.current
     const onPopState = () => syncFromLocation()
     window.addEventListener('popstate', onPopState)
     return () => {
-      cancelled = true
       window.removeEventListener('popstate', onPopState)
       syncClient.stop()
+      aborts.userNote?.abort()
+      aborts.bgNote?.abort()
+      aborts.backlink?.abort()
+      aborts.graph?.abort()
     }
-  }, [handleBackgroundSync, refreshNotesList, refreshTags, refreshGraph, syncFromLocation])
+  }, [handleBackgroundSync, refreshNotesList, refreshTags, syncFromLocation])
 
   useEffect(() => {
     if (!isMobile) setMobileDrawer('none')
@@ -841,7 +953,7 @@ export function App() {
       } else if (mod && !ev.shiftKey && ev.key.toLowerCase() === 'g') {
         ev.preventDefault()
         toggleGraphView()
-      } else if (ev.key === 'Escape') {
+      } else if (ev.key === 'Escape' && !ev.defaultPrevented) {
         setQuickOpen(false)
         setMobileDrawer('none')
       }
@@ -861,7 +973,10 @@ export function App() {
   }, [])
 
   const handleExpandAll = useCallback(() => {
-    const all = new Set(collectAllFolderPaths(buildNoteTree(notes)))
+    const all = new Set<string>()
+    for (const n of notes) {
+      for (const folder of ancestorFolders(n.path)) all.add(folder)
+    }
     saveExpandedFolders(all)
     setExpandedFolders(all)
   }, [notes])
@@ -883,7 +998,7 @@ export function App() {
       const nextUrl = buildTagUrl(
         tag,
         currentPathRef.current,
-        activeHeadingId,
+        activeHeadingIdRef.current,
         viewModeRef.current === 'graph' ? 'graph' : null,
       )
       // 必须把 hash 一并比较，否则带锚点的地址永远「不相等」，每次点击都重复压历史
@@ -891,7 +1006,7 @@ export function App() {
         history.pushState(null, '', nextUrl)
       }
     },
-    [isMobile, activeHeadingId],
+    [isMobile],
   )
 
   const handleOpenNoteDirect = useCallback(
@@ -910,12 +1025,99 @@ export function App() {
     [closeMobileDrawer, openNote],
   )
 
-  const effectiveLeftCollapsed = isMobile ? mobileDrawer !== 'left' : leftCollapsed
-  const defaultRightCollapsed = isTablet
-  const rightCollapsed = rightCollapsedOverride ?? defaultRightCollapsed
-  // 全局图谱视图下无大纲与局部图谱，自动收起右栏把完整画布空间还给图谱
-  const effectiveRightCollapsed =
-    viewMode === 'graph' ? true : isMobile ? mobileDrawer !== 'right' : rightCollapsed
+  const handleRetryTags = useCallback(() => {
+    setTagsError(null)
+    setTagsLoaded(false)
+    void refreshTags()
+  }, [refreshTags])
+
+  const handleRetryNotes = useCallback(() => {
+    setNotesError(null)
+    void refreshNotesList()
+  }, [refreshNotesList])
+
+  const handleRetryGraph = useCallback(() => {
+    setGraphError(null)
+    graphEtagRef.current = undefined
+    void refreshGraph()
+  }, [refreshGraph])
+
+  const handleRetryBacklinks = useCallback(() => {
+    const path = currentPathRef.current
+    if (path) {
+      setBacklinksError(null)
+      void refreshBacklinks(path)
+    }
+  }, [refreshBacklinks])
+
+  const handleSidebarGoHome = useCallback(() => {
+    closeMobileDrawer()
+    showHome(true)
+  }, [closeMobileDrawer, showHome])
+
+  const handleOpenQuickSwitcher = useCallback(() => {
+    closeMobileDrawer()
+    setQuickOpen(true)
+  }, [closeMobileDrawer])
+
+  const handleOpenTagNote = useCallback(
+    (path: string) => {
+      closeMobileDrawer()
+      void openNote(path, { pushUrl: true, preserveTag: true })
+    },
+    [closeMobileDrawer, openNote],
+  )
+
+  const handleSidebarTabChange = useCallback(
+    (tab: 'files' | 'search' | 'tags') => {
+      setSidebarTab(tab)
+      if (tab === 'search') {
+        if (isMobile) setMobileDrawer('left')
+        else setLeftCollapsed(false)
+        setSearchFocusSeq((n) => n + 1)
+      }
+    },
+    [isMobile],
+  )
+
+  const handleSidebarOpenNote = useCallback(
+    (
+      path: string,
+      extra?: {
+        line?: number
+        highlightText?: string
+        fallbackQuery?: string
+        caseSensitive?: boolean
+      },
+    ) => {
+      closeMobileDrawer()
+      void openNote(path, {
+        pushUrl: true,
+        line: extra?.line,
+        highlightText: extra?.highlightText,
+        fallbackQuery: extra?.fallbackQuery,
+        caseSensitive: extra?.caseSensitive,
+      })
+    },
+    [closeMobileDrawer, openNote],
+  )
+
+  const handleOpenGlobalGraph = useCallback(() => {
+    closeMobileDrawer()
+    showGraph(true)
+  }, [closeMobileDrawer, showGraph])
+
+  const handleJumpToHeading = useCallback(
+    (id: string) => {
+      setActiveHeadingId(id)
+      if (isMobile) closeMobileDrawer()
+      findHeadingInArticle(id)?.scrollIntoView({
+        behavior: preferredScrollBehavior(),
+        block: 'start',
+      })
+    },
+    [isMobile, closeMobileDrawer, findHeadingInArticle],
+  )
 
   return (
     <div id="app" className="app-shell">
@@ -932,63 +1134,27 @@ export function App() {
         tags={tags}
         tagsLoaded={tagsLoaded}
         tagsError={tagsError}
-        onRetryTags={() => {
-          // 立刻给用户反馈：清错误、回到加载态，再发请求
-          setTagsError(null)
-          setTagsLoaded(false)
-          void refreshTags()
-        }}
-        onRetryNotes={() => {
-          setNotesError(null)
-          void refreshNotesList()
-        }}
+        onRetryTags={handleRetryTags}
+        onRetryNotes={handleRetryNotes}
         activeTag={activeTag}
         currentPath={currentPath}
         expandedFolders={expandedFolders}
         scrollActiveSeq={scrollActiveSeq}
-        onGoHome={() => {
-          closeMobileDrawer()
-          showHome(true)
-        }}
-        onOpenQuickSwitcher={() => {
-          closeMobileDrawer()
-          setQuickOpen(true)
-        }}
+        onGoHome={handleSidebarGoHome}
+        onOpenQuickSwitcher={handleOpenQuickSwitcher}
         onSelectTag={handleSelectTag}
-        onOpenTagNote={(path) => {
-          closeMobileDrawer()
-          void openNote(path, { pushUrl: true, preserveTag: true })
-        }}
-        onTabChange={(tab) => {
-          setSidebarTab(tab)
-          if (tab === 'search') {
-            if (isMobile) setMobileDrawer('left')
-            else setLeftCollapsed(false)
-            setSearchFocusSeq((n) => n + 1)
-          }
-        }}
+        onOpenTagNote={handleOpenTagNote}
+        onTabChange={handleSidebarTabChange}
         onToggleFolder={handleToggleFolder}
         onExpandAll={handleExpandAll}
         onCollapseAll={handleCollapseAll}
-        onOpenNote={(path, extra) => {
-          closeMobileDrawer()
-          void openNote(path, {
-            pushUrl: true,
-            line: extra?.line,
-            highlightText: extra?.highlightText,
-            fallbackQuery: extra?.fallbackQuery,
-            caseSensitive: extra?.caseSensitive,
-          })
-        }}
+        onOpenNote={handleSidebarOpenNote}
       />
 
       <NoteView
         notes={notes}
         notesError={notesError}
-        onRetryNotes={() => {
-          setNotesError(null)
-          void refreshNotesList()
-        }}
+        onRetryNotes={handleRetryNotes}
         viewMode={viewMode}
         currentPath={currentPath}
         note={notePayload}
@@ -996,20 +1162,10 @@ export function App() {
         onRetryNote={retryOpenNote}
         backlinks={backlinks}
         backlinksError={backlinksError}
-        onRetryBacklinks={() => {
-          const path = currentPathRef.current
-          if (path) {
-            setBacklinksError(null)
-            void refreshBacklinks(path)
-          }
-        }}
+        onRetryBacklinks={handleRetryBacklinks}
         graph={graph}
         graphError={graphError}
-        onRetryGraph={() => {
-          setGraphError(null)
-          graphEtagRef.current = undefined
-          void refreshGraph()
-        }}
+        onRetryGraph={handleRetryGraph}
         activeGraphNotePath={currentPath ?? lastNotePath}
         theme={theme}
         renderedHtml={rendered.html}
@@ -1018,7 +1174,9 @@ export function App() {
         syncTime={syncTime}
         readerScrollRef={readerScrollRef}
         articleContentRef={articleContentRef}
-        onScroll={updateTocActive}
+        onScroll={handleReaderScroll}
+        leftExpanded={!effectiveLeftCollapsed}
+        rightExpanded={!effectiveRightCollapsed}
         onToggleLeft={() => {
           if (isMobile) setMobileDrawer((d) => (d === 'left' ? 'none' : 'left'))
           else setLeftCollapsed((v) => !v)
@@ -1042,22 +1200,12 @@ export function App() {
         graph={graph}
         graphError={graphError}
         theme={theme}
-        onRetryGraph={() => {
-          setGraphError(null)
-          graphEtagRef.current = undefined
-          void refreshGraph()
-        }}
+        onRetryGraph={handleRetryGraph}
         onOpenNote={handleOpenLocalNote}
         onOpenTag={handleSelectTag}
-        onOpenGlobalGraph={() => {
-          closeMobileDrawer()
-          showGraph(true)
-        }}
-        onJumpToHeading={(id) => {
-          setActiveHeadingId(id)
-          if (isMobile) closeMobileDrawer()
-          findHeadingInArticle(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-        }}
+        onOpenGlobalGraph={handleOpenGlobalGraph}
+        onLocalExpandedChange={setLocalGraphExpanded}
+        onJumpToHeading={handleJumpToHeading}
       />
 
       <QuickSwitcher
