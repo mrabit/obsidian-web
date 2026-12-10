@@ -4,6 +4,7 @@ dist
 .agents
 test
 .snapshots
+vault
 .env
 .env.*
 !.env.example

@@ -34,7 +34,7 @@
 - **原生体验的只读 Web 预览器**：
   - **三栏阅读 & 响应式**：文件树 / 全文搜索 / 标签面板、正文 + Frontmatter 属性、右栏局部图谱 + ScrollSpy 大纲；支持暗/浅双主题与桌面 / 平板 / 移动端（≤768px 抽屉）三档断点。
   - **全局与局部关系图谱**：零额外运行时依赖的 Canvas 四叉树力导向图谱（`Cmd/Ctrl+G` 切换全屏），支持目录自动配色、悬停高亮、1/2 跳局部视图、标签关联开关与偏好记忆。
-  - **完整 Obsidian 语法**：支持 `[[双链]]`、`![[嵌入]]`（图片白名单直出 + 协商缓存）、站内相对链接、Callout、代码块高亮、`#标签`（含 `parent/child` 层级展开）与反向链接；搜索可精准定位并高亮代码行、表格、Frontmatter 与折叠 Callout。
+  - **常用 Obsidian 语法**：支持 `[[双链]]`、`![[嵌入]]`（图片白名单直出 + 协商缓存）、站内相对链接、Callout、代码块高亮、`#标签`（含 `parent/child` 层级展开）与反向链接；搜索可精准定位并高亮代码行、表格、Frontmatter 与折叠 Callout（不解析 `$...$` 数学公式，避免脚本环境变量被误渲染）。
   - **实时同步与降级**：MCP 写入毫秒级 SSE 推送，有在线客户端时按需轮询兜底外部改盘，断连自动降级短轮询。
 
 ## 快速开始
@@ -97,28 +97,31 @@ curl http://127.0.0.1:38472/healthz
 
 针对 AI Agent 改写知识库的常见风险，所有写入路径强制经过以下守卫：
 
-| 守卫                | 行为说明                                                                           |
-| ------------------- | ---------------------------------------------------------------------------------- |
-| **无按标题整节写**  | 局部修改仅允许精确串（`notes_replace`）或行号区间（`notes_replace_lines`）         |
-| **唯一命中**        | `notes_replace` 命中多处直接拒绝，要求补充上下文或显式 `all=true`                  |
-| **ETag 乐观锁**     | 覆盖已有笔记必须携带最新 `etag`，并发修改自动拦截                                  |
-| **缩小守卫**        | 整篇覆写后体积不足原文件 50% 时拒绝，需显式 `allowShrink=true`                     |
-| **写前快照 + 原子** | 写入前备份至 Vault 外的 `SNAPSHOT_DIR`（每篇保留最近 30 份），临时文件 rename 落盘 |
-| **软删除 + 审计**   | `notes_delete` 移入回收站可还原；全部 MCP 调用脱敏落盘至 `audit/YYYY-MM-DD.jsonl`  |
+| 守卫                | 行为说明                                                                                       |
+| ------------------- | ---------------------------------------------------------------------------------------------- |
+| **无按标题整节写**  | 局部修改仅允许精确串（`notes_replace`）或行号区间（`notes_replace_lines`）                     |
+| **唯一命中**        | `notes_replace` 命中多处直接拒绝，要求补充上下文或显式 `all=true`                              |
+| **ETag 乐观锁**     | 覆盖已有笔记必须携带最新 `etag`，并发修改自动拦截                                              |
+| **缩小守卫**        | 整篇覆写后体积不足原文件 50% 时拒绝，需显式 `allowShrink=true`                                 |
+| **写前快照 + 原子** | 写入前备份至 Vault 外的 `SNAPSHOT_DIR`（每篇保留最近 30 份），临时文件 rename 落盘             |
+| **软删除 + 审计**   | `notes_delete` 移入回收站可还原；全部 MCP 调用脱敏落盘至 `SNAPSHOT_DIR/audit/YYYY-MM-DD.jsonl` |
 
 ## 环境变量
 
 | 变量                   | 默认值       | 说明                                                                                            |
 | ---------------------- | ------------ | ----------------------------------------------------------------------------------------------- |
-| `VAULT_PATH`           | `/vault`     | 容器/进程内 Vault 根目录，不存在则启动失败                                                      |
+| `VAULT_HOST_PATH`      | `./vault`    | 仅 Docker Compose `.env` 插值用：宿主机 Vault 路径（挂载至容器 `/vault`）                       |
+| `VAULT_PATH`           | `/vault`     | 进程内 Vault 根目录，不存在则启动失败                                                           |
 | `SNAPSHOT_DIR`         | `/snapshots` | 快照、回收站与审计日志目录，**必须位于 Vault 之外**                                             |
-| `PORT`                 | `3000`       | 服务监听端口                                                                                    |
-| `HOST`                 | `0.0.0.0`    | 服务监听地址                                                                                    |
+| `PORT`                 | `3000`       | 进程监听端口（Docker Compose 默认将宿主机 `:38472` 映射到容器 `:3000`）                         |
+| `HOST`                 | `0.0.0.0`    | 进程监听地址                                                                                    |
 | `AUTH_TOKEN`           | 无           | 设置后 `/mcp` 与 `/mcp/` 强制校验 `Authorization: Bearer <token>`；未设则不校验身份             |
 | `AUDIT_RETENTION_DAYS` | `30`         | MCP 审计日志保留天数（`0–3650`）；落盘于 `SNAPSHOT_DIR/audit/YYYY-MM-DD.jsonl`，`0` 仅写 stdout |
 
+> Docker Compose 模式下，`.env` 仅参与 `VAULT_HOST_PATH`、`AUTH_TOKEN`、`AUDIT_RETENTION_DAYS` 三个变量的插值；修改端口映射或容器内路径请直接调整 `docker-compose.yml`。
+
 <details>
-<summary><strong>HTTP 路由与只读 API（13 个端点）</strong></summary>
+<summary><strong>HTTP 路由与只读 API</strong></summary>
 
 | 路径                            | 方法   | 说明                                                                         |
 | ------------------------------- | ------ | ---------------------------------------------------------------------------- |
@@ -152,10 +155,12 @@ VAULT_PATH=/path/to/your/vault SNAPSHOT_DIR=/tmp/obsidian-snapshots npm run dev
 npm run dev:web
 ```
 
-构建与校验命令：
+构建、生产启动与校验命令：
 
 ```bash
 npm run build          # 编译服务端 dist/ 与前端 dist/web/
+VAULT_PATH=/path/to/your/vault SNAPSHOT_DIR=/tmp/obsidian-snapshots npm start
+
 npm run typecheck      # 全量类型检查（tsconfig / tsconfig.build / tsconfig.web）
 npm run lint           # ESLint（含 react-hooks 规则）
 npm run format:check   # Prettier 格式检查

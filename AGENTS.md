@@ -186,7 +186,7 @@ Dockerfile 的 HEALTHCHECK 打这个接口，`docker ps` 的 `(healthy)` 来自�
 
 每次代码改动准备提交或发版前，按顺序核对以下几项：
 
-1. **升级版本号**：按 semver 修改 `package.json` 的 `version`（修 bug 升 patch、行为变更或新功能升 minor、破坏工具签名升 major）；若改动了依赖或版本号，确认 `package-lock.json` 与之一致（Dockerfile 使用 `npm ci`）。
+1. **升级版本号**：按 semver 修改 `package.json` 的 `version`（修 bug 升 patch、行为变更或新功能升 minor、破坏工具签名升 major）；若改动了依赖或版本号，确认 `package-lock.json` 与之一致（Dockerfile 使用 `npm ci`），并同步更新 `README.md` 顶部的版本徽章。
 2. **本地校验全过**：依次执行并确认全部通过：
    ```bash
    npm run typecheck && npm run lint && npm run format:check && npm test && npm run test:e2e
