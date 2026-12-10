@@ -19,7 +19,7 @@ npm run dev:web               # Vite 前端开发服（带 HMR，代理 /api /mc
 npx eslint . && npx prettier --check .
 
 # Docker（会重启正在运行的容器，需先经用户同意）
-docker compose up -d --build  # 监听 :38472，mount 见 docker-compose.yml
+docker compose up -d --build  # 监听 ${HOST_PORT:-3000}，mount 见 docker-compose.yml
 ```
 
 ## 架构
@@ -91,7 +91,7 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 | `AUTH_TOKEN`           | 无           | 设置后 `/mcp` 必须带 `Authorization: Bearer <token>`；不设则**完全不校验身份**                      |
 | `AUDIT_RETENTION_DAYS` | `30`         | MCP 审计日志保留天数（`0–3650`），落盘于 `SNAPSHOT_DIR/audit/YYYY-MM-DD.jsonl`；`0` 表示仅写 stdout |
 
-`VAULT_PATH` 与 `SNAPSHOT_DIR` 在 `docker-compose.yml` 和 Dockerfile 的 `ENV` 中均有给定；`PORT` 仅在 Dockerfile 的 `ENV` 中设为 `3000`（compose 通过 `ports` 映射宿主机 `:38472` 到容器 `:3000`）；`HOST` 两处都没设，走 `src/config.ts` 里的默认值 `0.0.0.0`，要改得往 compose 里加 `environment`。**`.env` 只影响 compose 变量插值**：`AUTH_TOKEN`、`VAULT_HOST_PATH`（宿主 vault 路径，`${VAULT_HOST_PATH:-...}` 的默认值写在 compose 里）和 `AUDIT_RETENTION_DAYS`（留空默认 30，见 `.env.example`）。要改容器内的 vault 路径或端口，改 compose 文件。
+`VAULT_PATH` 与 `SNAPSHOT_DIR` 在 `docker-compose.yml` 和 Dockerfile 的 `ENV` 中均有给定；`PORT` 仅在 Dockerfile 的 `ENV` 中设为 `3000`（compose 通过 `ports` 映射宿主机 `${HOST_PORT:-3000}` 到容器 `:3000`）；`HOST` 两处都没设，走 `src/config.ts` 里的默认值 `0.0.0.0`，要改得往 compose 里加 `environment`。**`.env` 只影响 compose 变量插值**：`AUTH_TOKEN`、`HOST_PORT`（宿主机映射端口，默认 `3000`）、`VAULT_HOST_PATH`（宿主 vault 路径，默认 `./vault`）和 `AUDIT_RETENTION_DAYS`（留空默认 30，见 `.env.example`）。要改容器内的 vault 路径或进程监听配置，改 compose 文件。
 
 ## 工具清单
 
@@ -129,7 +129,7 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 
 Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/api/note`、`/api/search`、`/api/tags`、`/api/asset`、`/api/backlinks`、`/api/graph`、`/api/events`）**只提供只读查询、不暴露任何写入/快照/回收站能力**，暂不做独立鉴权，由外层反向代理网关负责访问控制。未知路径继续严格返回 `404`（不做 SPA fallback，笔记导航走 `/?note=...` 查询参数，全局图谱走 `/?view=graph`）。`/api/asset` 只按图片扩展名白名单放行（超 32MB 拒绝、SVG 带 CSP 沙箱、`name=` 搜索跳过保留目录与符号链接），白名单外的一律 404。
 
-没设 `AUTH_TOKEN` 时服务**不做任何校验**——任何能访问 `:38472` 的机器都能读写删整个 vault。启动日志会明确打印 `(auth: NONE)` 警告。token 放在仓库根的 `.env`（已 gitignore，权限 600），由 compose 的 `AUTH_TOKEN=${AUTH_TOKEN:-}` 注入。
+没设 `AUTH_TOKEN` 时服务**不做任何校验**——任何能访问宿主机映射端口（`${HOST_PORT:-3000}`）的机器都能读写删整个 vault。启动日志会明确打印 `(auth: NONE)` 警告。token 放在仓库根的 `.env`（已 gitignore，权限 600），由 compose 的 `AUTH_TOKEN=${AUTH_TOKEN:-}` 注入。
 
 ## Web 预览器与实时同步
 
@@ -154,7 +154,7 @@ Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/ap
 
 免鉴权接口不回传 vault 路径，只回状态——`vault` 字段曾把宿主目录结构暴露给任何能连上端口的机器。
 
-Dockerfile 的 HEALTHCHECK 打这个接口，`docker ps` 的 `(healthy)` 来自它。注意外部域名整个走鉴权网关，`/healthz` 也会 302 到授权页；要从外部监控请直连内网地址的 `:38472/healthz` 或在网关放行该路径。
+Dockerfile 的 HEALTHCHECK 打这个接口，`docker ps` 的 `(healthy)` 来自它。注意外部域名整个走鉴权网关，`/healthz` 也会 302 到授权页；要从外部监控请直连内网地址的 `:${HOST_PORT:-3000}/healthz` 或在网关放行该路径。
 
 ## 测试
 
@@ -162,7 +162,7 @@ Dockerfile 的 HEALTHCHECK 打这个接口，`docker ps` 的 `(healthy)` 来自�
 
 ## 接入方式
 
-客户端配置：`<对外域名>/mcp/`（反代到容器 `:38472`）。
+客户端配置：`<对外域名>/mcp/`（反代到宿主机 `:${HOST_PORT:-3000}`）。
 
 **路径 `/mcp` 和 `/mcp/` 都接受**——旧实现是透明代理不区分，客户端配置里写的是带尾斜杠的 `/mcp/`，新实现早期只认 `/mcp` 曾导致 `ENDPOINT_NOT_FOUND` 断连，已有回归测试。
 
@@ -194,4 +194,4 @@ Dockerfile 的 HEALTHCHECK 打这个接口，`docker ps` 的 `(healthy)` 来自�
 3. **前端真浏览器验证（涉及 `web/` 或预览渲染/交互/样式改动时必做；纯后端改动可跳过）**：`jsdom` 单测覆盖不了真实 CSS 布局、图片实载、滚动定位与断点切换。用临时测试 vault 和空闲本地端口启动 `node dist/index.js`（不触碰运行中的容器），在真实浏览器（如 `ego-browser`）里实测本次改动涉及的渲染、交互、异常态/重试与移动端窄屏（如 375px）布局，验完关闭临时进程并清理临时目录。
 4. **文档与清单同步**：若增删工具、调整安全守卫、变更环境变量或 `annotations`，同步更新 `README.md`、`AGENTS.md` 与 `test/mcp.test.ts` 的工具清单测试。
 5. **检查提交范围**：用 `git status` 和 `git diff --staged` 核对，确认未误提交 `.env`（含 `AUTH_TOKEN`）、`.snapshots/`、`dist/` 或临时文件。
-6. **容器构建与健康验证（需发版部署时，且必须先经用户同意）**：第 1–5 步是本地校验，AI 可自行完成；**本步会重启正在运行的容器，属于对用户环境的改动，未经用户明确同意不得执行**——只做代码改动、未经用户要求部署时，到此为止，把「可以发版」的判断权交给用户。得到同意后再执行 `docker compose up -d --build`，确认 `GET http://127.0.0.1:38472/healthz` 返回的 `version` 与 `package.json` 一致、`status` 为 `ok`、`docker ps` 显示 `(healthy)`，且容器启动日志未出现意外的 `(auth: NONE)` 警告。
+6. **容器构建与健康验证（需发版部署时，且必须先经用户同意）**：第 1–5 步是本地校验，AI 可自行完成；**本步会重启正在运行的容器，属于对用户环境的改动，未经用户明确同意不得执行**——只做代码改动、未经用户要求部署时，到此为止，把「可以发版」的判断权交给用户。得到同意后再执行 `docker compose up -d --build`，通过 `docker compose port obsidian-web 3000` 确认宿主机实际映射端口（对应 `.env` 中的 `HOST_PORT`，默认 `3000`；注意 `.env` 不会自动导入当前 Shell），再确认 `GET http://127.0.0.1:<映射端口>/healthz` 返回的 `version` 与 `package.json` 一致、`status` 为 `ok`、`docker ps` 显示 `(healthy)`，且容器启动日志未出现意外的 `(auth: NONE)` 警告。

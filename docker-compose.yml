@@ -3,7 +3,7 @@ services:
     build:
       context: .
     ports:
-      - '38472:3000'
+      - '${HOST_PORT:-3000}:3000'
     volumes:
       - ${VAULT_HOST_PATH:-./vault}:/vault
       - ./.snapshots:/snapshots

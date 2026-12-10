@@ -51,7 +51,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"
 # VAULT_HOST_PATH=/path/to/your/vault
 ```
 
-2. 构建并启动服务（默认映射宿主机 `:38472 -> :3000`）：
+2. 构建并启动服务（默认映射宿主机 `:3000 -> :3000`，可在 `.env` 中通过 `HOST_PORT` 调整宿主机端口）：
 
 ```bash
 docker compose up -d --build
@@ -60,8 +60,8 @@ docker compose up -d --build
 3. 验证健康状态并打开 Web 预览器：
 
 ```bash
-curl http://127.0.0.1:38472/healthz
-# 浏览器访问 http://127.0.0.1:38472/
+curl http://127.0.0.1:3000/healthz
+# 浏览器访问 http://127.0.0.1:3000/
 ```
 
 > Web 预览路由仅提供只读查询，不暴露任何写入、快照或回收站能力；对外网暴露时建议前置反向代理或鉴权网关。
@@ -74,7 +74,7 @@ curl http://127.0.0.1:38472/healthz
 {
   "mcpServers": {
     "obsidian": {
-      "url": "http://127.0.0.1:38472/mcp/",
+      "url": "http://127.0.0.1:3000/mcp/",
       "headers": {
         "Authorization": "Bearer <AUTH_TOKEN>"
       }
@@ -110,15 +110,16 @@ curl http://127.0.0.1:38472/healthz
 
 | 变量                   | 默认值       | 说明                                                                                            |
 | ---------------------- | ------------ | ----------------------------------------------------------------------------------------------- |
+| `HOST_PORT`            | `3000`       | 仅 Docker Compose `.env` 插值用：宿主机映射端口（映射到容器 `:3000`）                           |
 | `VAULT_HOST_PATH`      | `./vault`    | 仅 Docker Compose `.env` 插值用：宿主机 Vault 路径（挂载至容器 `/vault`）                       |
 | `VAULT_PATH`           | `/vault`     | 进程内 Vault 根目录，不存在则启动失败                                                           |
 | `SNAPSHOT_DIR`         | `/snapshots` | 快照、回收站与审计日志目录，**必须位于 Vault 之外**                                             |
-| `PORT`                 | `3000`       | 进程监听端口（Docker Compose 默认将宿主机 `:38472` 映射到容器 `:3000`）                         |
+| `PORT`                 | `3000`       | 进程监听端口（容器内默认固定 `3000`，本地非 Docker 启动时可直接修改）                           |
 | `HOST`                 | `0.0.0.0`    | 进程监听地址                                                                                    |
 | `AUTH_TOKEN`           | 无           | 设置后 `/mcp` 与 `/mcp/` 强制校验 `Authorization: Bearer <token>`；未设则不校验身份             |
 | `AUDIT_RETENTION_DAYS` | `30`         | MCP 审计日志保留天数（`0–3650`）；落盘于 `SNAPSHOT_DIR/audit/YYYY-MM-DD.jsonl`，`0` 仅写 stdout |
 
-> Docker Compose 模式下，`.env` 仅参与 `VAULT_HOST_PATH`、`AUTH_TOKEN`、`AUDIT_RETENTION_DAYS` 三个变量的插值；修改端口映射或容器内路径请直接调整 `docker-compose.yml`。
+> Docker Compose 模式下，`.env` 仅参与 `HOST_PORT`、`VAULT_HOST_PATH`、`AUTH_TOKEN`、`AUDIT_RETENTION_DAYS` 四个变量的插值；修改容器内路径或进程监听配置请直接调整 `docker-compose.yml`。
 
 <details>
 <summary><strong>HTTP 路由与只读 API</strong></summary>
