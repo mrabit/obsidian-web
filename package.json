@@ -24,7 +24,7 @@
     "vault"
   ],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "marked": "^18.4.0",

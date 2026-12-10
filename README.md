@@ -154,3 +154,7 @@ npm run build          # 构建服务端 dist/ 与前端 dist/web/
 ```
 
 更详细的架构约束、安全模型实现细节与发版自检流程见 [AGENTS.md](./AGENTS.md)。
+
+## License
+
+[MIT](./LICENSE) © 2026 mrabit
