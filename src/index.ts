@@ -12,7 +12,8 @@ try {
   process.exit(1)
 }
 
-const { vaultRoot, snapshots, archiveDir, port, host, authToken, auditRetentionDays } = config
+const { vaultRoot, snapshots, archiveDir, port, host, authToken, shareSecret, auditRetentionDays } =
+  config
 
 if (!authToken) {
   console.error('[obsidian-web] 未设置 AUTH_TOKEN，服务将不校验身份。')
@@ -26,6 +27,7 @@ const server = await startHttpServer({
   port,
   host,
   authToken,
+  shareSecret,
   auditRetentionDays,
 })
 
@@ -42,6 +44,9 @@ console.log(
     ` (auth: ${authToken ? 'bearer token' : 'NONE'})`,
 )
 console.log(`[obsidian-web] web preview on http://${host}:${portOf(server)}/`)
+console.log(
+  `[obsidian-web] guest share: ${shareSecret ? 'enabled (/share/<token>)' : 'disabled (set SHARE_SECRET to enable)'}`,
+)
 
 let shuttingDown = false
 const SHUTDOWN_TIMEOUT_MS = 8000

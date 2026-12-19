@@ -25,6 +25,8 @@ export interface HttpOptions extends VaultCtx {
   host?: string
   /** 设置后所有 /mcp 请求必须带 `Authorization: Bearer <token>`；/healthz 与只读 Web 路由免鉴权 */
   authToken?: string
+  /** 设置后启用 /share/<token> 访客单篇分享与 /api/share-link；未设置则分享路由统一 404 */
+  shareSecret?: string
   /** 单次请求体最大字节数，默认 10 MiB */
   maxBodyBytes?: number
   /** Web 静态产物目录，默认指向 dist/web */
@@ -282,6 +284,7 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
             ctx: vaultCtx,
             hub,
             webDir: opts.webDir,
+            shareSecret: opts.shareSecret,
           })
           if (!handled) {
             res.writeHead(404, { 'content-type': 'text/plain' })

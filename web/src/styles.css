@@ -2558,3 +2558,42 @@ details.callout > summary.callout-title {
     touch-action: manipulation;
   }
 }
+
+/* ── 访客分享按钮与单篇分享页 ── */
+.icon-btn.is-copied {
+  color: var(--status-live);
+  border-color: var(--status-live);
+}
+
+.icon-btn.is-error {
+  color: var(--status-warn);
+  border-color: var(--status-warn);
+}
+
+.markdown-body .share-wikilink {
+  color: inherit;
+  cursor: text;
+}
+
+.markdown-body .share-tag {
+  display: inline-block;
+  font-size: 0.85em;
+  line-height: 1.45;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  cursor: text;
+}
+
+.share-state {
+  padding: 64px 0;
+  text-align: center;
+}
+
+.share-state h2 {
+  font-size: 20px;
+  font-weight: 600;
+  margin-bottom: 10px;
+}

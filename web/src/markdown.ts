@@ -73,11 +73,17 @@ export interface RenderedHeading {
   id: string
 }
 
+export interface ShareRenderMode {
+  token: string
+}
+
 export interface RenderNoteOptions {
   notePaths: string[]
   /** 可选预建路径索引：调用方用 useMemo 缓存后传入，避免每次切笔记重排全库路径 */
   noteIndex?: NotePathIndex
   currentPath?: string
+  /** 访客单篇分享模式：双链/嵌入/标签降级为不可点击纯文本，图片改走 /share/<token>/asset */
+  shareMode?: ShareRenderMode
   sanitize?: (html: string) => string
 }
 
@@ -123,6 +129,21 @@ export const SANITIZE_CONFIG = {
 }
 
 const UNSAFE_IMG_SCHEME_RE = /^(?:data|javascript|vbscript|file):/i
+const EXTERNAL_IMG_URL_RE = /^(?:https?:)?\/\//i
+const SHARE_STRIPPED_ATTRS = ['data-note-path', 'data-note-heading', 'data-unresolved', 'data-tag']
+const SHARE_MEDIA_TAGS = new Set(['SOURCE', 'VIDEO', 'AUDIO'])
+const SHARE_SVG_IMAGE_TAGS = new Set(['IMAGE', 'FEIMAGE'])
+
+function isAllowedShareAssetUrl(url: string, sharePrefix: string): boolean {
+  return EXTERNAL_IMG_URL_RE.test(url) || url.startsWith(sharePrefix)
+}
+
+function sanitizeShareUrlAttr(node: Element, attr: string, sharePrefix: string): void {
+  const val = node.getAttribute(attr)?.trim() ?? ''
+  if (val && !isAllowedShareAssetUrl(val, sharePrefix)) {
+    node.removeAttribute(attr)
+  }
+}
 
 type PurifyLike = {
   isSupported?: boolean
@@ -130,18 +151,51 @@ type PurifyLike = {
   addHook: (name: 'afterSanitizeAttributes', cb: (node: Element) => void) => void
 }
 
+export interface SanitizerOptions {
+  /** 同步回调返回当前生效的分享图片前缀（非空表示处于访客分享模式） */
+  getShareAssetPrefix?: () => string | null
+}
+
 /**
  * 为指定 DOMPurify 实例安装安全加固钩子，补齐原始 HTML 的安全边界：
  * - 所有 target="_blank" 链接强制带 rel="noopener noreferrer"，避免泄露私有笔记路径 Referer；
  * - 拦截原始 HTML `<img src="data:...">` 等非网页协议；
+ *   分享模式下对 img/source/video/audio/svg image 仅放行外链或当前 token 的 /share/<token>/asset? 并移除 srcset，
+ *   同时移除原始 HTML `<a>` 上非 `#` 锚点且非外链的站内/相对 href；
+ * - 分享模式下移除站内导航/标签数据属性；
  * - 仅允许 GFM 任务列表的只读 `<input type="checkbox" disabled>`，移除其他表单输入控件。
  */
-export function createHtmlSanitizer(purify: PurifyLike): (html: string) => string {
+export function createHtmlSanitizer(
+  purify: PurifyLike,
+  opts?: SanitizerOptions,
+): (html: string) => string {
   purify.addHook('afterSanitizeAttributes', (node) => {
-    const tag = node.tagName
+    const tag = node.tagName.toUpperCase()
+    const sharePrefix = opts?.getShareAssetPrefix?.() ?? null
+    if (sharePrefix) {
+      for (const attr of SHARE_STRIPPED_ATTRS) {
+        if (node.hasAttribute(attr)) node.removeAttribute(attr)
+      }
+      if (tag === 'A') {
+        const href = node.getAttribute('href')?.trim() ?? ''
+        if (href && !href.startsWith('#') && !isExternalHref(href)) {
+          node.removeAttribute('href')
+        }
+      } else if (tag === 'IMG') {
+        if (node.hasAttribute('srcset')) node.removeAttribute('srcset')
+        sanitizeShareUrlAttr(node, 'src', sharePrefix)
+      } else if (SHARE_MEDIA_TAGS.has(tag)) {
+        if (node.hasAttribute('srcset')) node.removeAttribute('srcset')
+        sanitizeShareUrlAttr(node, 'src', sharePrefix)
+        if (tag === 'VIDEO') sanitizeShareUrlAttr(node, 'poster', sharePrefix)
+      } else if (SHARE_SVG_IMAGE_TAGS.has(tag)) {
+        sanitizeShareUrlAttr(node, 'href', sharePrefix)
+        sanitizeShareUrlAttr(node, 'xlink:href', sharePrefix)
+      }
+    }
     if (tag === 'A' && node.getAttribute('target')?.toLowerCase() === '_blank') {
       node.setAttribute('rel', 'noopener noreferrer')
-    } else if (tag === 'IMG') {
+    } else if (!sharePrefix && tag === 'IMG') {
       const src = node.getAttribute('src')?.trim() ?? ''
       if (src && UNSAFE_IMG_SCHEME_RE.test(src)) {
         node.removeAttribute('src')
@@ -157,20 +211,31 @@ export function createHtmlSanitizer(purify: PurifyLike): (html: string) => strin
   return (html: string) => purify.sanitize(html, SANITIZE_CONFIG)
 }
 
+let activeShareAssetPrefix: string | null = null
 let defaultSanitizerFn: ((html: string) => string) | null = null
 
-function defaultSanitize(html: string): string {
+function defaultSanitize(html: string, shareAssetPrefix?: string | null): string {
   const raw = DOMPurify as unknown as PurifyLike | ((w: Window) => PurifyLike)
   if (typeof (raw as PurifyLike).addHook !== 'function') {
     // Node/jsdom 测试环境：导入时无全局 window，DOMPurify 为工厂函数，按当前 window 动态实例化
     if (typeof window !== 'undefined' && typeof raw === 'function') {
-      return createHtmlSanitizer(raw(window))(html)
+      return createHtmlSanitizer(raw(window), {
+        getShareAssetPrefix: () => shareAssetPrefix ?? null,
+      })(html)
     }
   }
   if (!defaultSanitizerFn) {
-    defaultSanitizerFn = createHtmlSanitizer(raw as PurifyLike)
+    defaultSanitizerFn = createHtmlSanitizer(raw as PurifyLike, {
+      getShareAssetPrefix: () => activeShareAssetPrefix,
+    })
   }
-  return defaultSanitizerFn(html)
+  const prev = activeShareAssetPrefix
+  activeShareAssetPrefix = shareAssetPrefix ?? null
+  try {
+    return defaultSanitizerFn(html)
+  } finally {
+    activeShareAssetPrefix = prev
+  }
 }
 
 function escapeHtml(input: string): string {
@@ -240,12 +305,20 @@ function assetNameUrl(name: string): string {
   return `/api/asset?name=${encodeURIComponent(name)}`
 }
 
+function shareAssetBase(token: string): string {
+  return `/share/${encodeURIComponent(token)}/asset?`
+}
+
 function createWikiLinkExtensionForNote(
   noteIndex: NotePathIndex,
   currentPath?: string,
+  shareMode?: ShareRenderMode,
 ): TokenizerAndRendererExtension {
   // 词法来自 src/tag-syntax.ts（后端共用同一份），这里只提供依赖笔记路径集合的渲染
   return createWikiLinkExtension((t) => {
+    if (shareMode) {
+      return `<span class="share-wikilink">${escapeHtml(t.label)}</span>`
+    }
     const resolved = t.target ? resolveWikiTarget(t.target, noteIndex) : (currentPath ?? null)
     const headingSlug = t.heading ? slugifyHeading(t.heading) : ''
     if (!resolved) {
@@ -257,14 +330,22 @@ function createWikiLinkExtensionForNote(
   })
 }
 
-/** `![[...]]` 嵌入：图片类目标走 /api/asset，笔记类目标渲染成可点链接（同双链导航） */
+/** `![[...]]` 嵌入：图片类目标走 /api/asset（分享模式走 /share/<token>/asset），笔记类目标渲染成可点链接或纯文本 */
 function createWikiEmbedExtensionForNote(
   noteIndex: NotePathIndex,
   currentPath?: string,
+  shareMode?: ShareRenderMode,
 ): TokenizerAndRendererExtension {
   return createWikiEmbedExtension((t) => {
     const target = t.target.trim().replace(/\\/g, '/')
     if (EMBED_IMAGE_EXT_RE.test(target)) {
+      if (shareMode) {
+        const base = shareAssetBase(shareMode.token)
+        const src = !target.includes('/')
+          ? `${base}name=${encodeURIComponent(target)}`
+          : `${base}kind=wiki&path=${encodeURIComponent(target)}`
+        return `<img class="embed-image" src="${escapeHtml(src)}" alt="${escapeHtml(t.label)}" loading="lazy">`
+      }
       if (!target.includes('/')) {
         return `<img class="embed-image" src="${escapeHtml(assetNameUrl(target))}" alt="${escapeHtml(t.label)}" loading="lazy">`
       }
@@ -273,6 +354,9 @@ function createWikiEmbedExtensionForNote(
         return `<span class="wikilink is-unresolved" data-unresolved="true" title="无效图片路径: ${escapeHtml(target)}">${escapeHtml(t.label)}</span>`
       }
       return `<img class="embed-image" src="${escapeHtml(assetPathUrl(normalized))}" alt="${escapeHtml(t.label)}" loading="lazy">`
+    }
+    if (shareMode) {
+      return `<span class="share-wikilink">${escapeHtml(t.label)}</span>`
     }
     // `![[#标题]]` 嵌入当前笔记的章节：目标退化为当前路径
     const resolved = target ? resolveWikiTarget(target, noteIndex) : (currentPath ?? null)
@@ -406,6 +490,9 @@ export function renderMarkdown(markdown: string, opts: RenderNoteOptions): Rende
           : ''
         return `<a href="${escapeHtml(trimmedHref)}"${titleAttr}${extra}>${text}</a>`
       }
+      if (opts.shareMode) {
+        return `<span class="share-wikilink">${text}</span>`
+      }
       // 站内相对路径：解析成笔记就转成与双链同类的站内导航，不再让浏览器直接请求 404
       const resolved = resolveNoteHref(trimmedHref, opts.currentPath, noteIndex)
       if (resolved) {
@@ -430,6 +517,13 @@ export function renderMarkdown(markdown: string, opts: RenderNoteOptions): Rende
         return `<img src="${escapeHtml(trimmed)}" alt="${escapeHtml(text)}"${titleAttr} loading="lazy">`
       }
       if (isExternalHref(trimmed)) return escapeHtml(text)
+      if (opts.shareMode) {
+        const hashIdx = trimmed.indexOf('#')
+        const rawFilePart = (hashIdx === -1 ? trimmed : trimmed.slice(0, hashIdx)).trim()
+        if (!rawFilePart) return escapeHtml(text)
+        const src = `${shareAssetBase(opts.shareMode.token)}kind=md&path=${encodeURIComponent(rawFilePart)}`
+        return `<img src="${escapeHtml(src)}" alt="${escapeHtml(text)}"${titleAttr} loading="lazy">`
+      }
       // vault 内相对图片：改走 /api/asset，由服务端做路径守卫与白名单校验
       const resolved = resolveVaultAssetPath(trimmed, opts.currentPath)
       if (!resolved) return escapeHtml(text)
@@ -441,11 +535,16 @@ export function renderMarkdown(markdown: string, opts: RenderNoteOptions): Rende
     gfm: true,
     breaks: false,
   })
+  const tagExt = opts.shareMode
+    ? createTagExtension(
+        (_tag, raw) => `<span class="tag-pill share-tag">${escapeHtml(raw)}</span>`,
+      )
+    : createTagExtension()
   marked.use({
     extensions: [
-      createTagExtension(),
-      createWikiEmbedExtensionForNote(noteIndex, opts.currentPath),
-      createWikiLinkExtensionForNote(noteIndex, opts.currentPath),
+      tagExt,
+      createWikiEmbedExtensionForNote(noteIndex, opts.currentPath, opts.shareMode),
+      createWikiLinkExtensionForNote(noteIndex, opts.currentPath, opts.shareMode),
     ],
     renderer,
     hooks: {
@@ -459,9 +558,10 @@ export function renderMarkdown(markdown: string, opts: RenderNoteOptions): Rende
   })
 
   const rawHtml = marked.parse(body) as string
-  const sanitize = opts.sanitize ?? defaultSanitize
+  const sanitize = opts.sanitize
+  const sharePrefix = opts.shareMode ? shareAssetBase(opts.shareMode.token) : null
   return {
-    html: sanitize(rawHtml),
+    html: sanitize ? sanitize(rawHtml) : defaultSanitize(rawHtml, sharePrefix),
     headings,
   }
 }

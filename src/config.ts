@@ -11,6 +11,7 @@ export interface AppConfig {
   port: number
   host: string
   authToken?: string
+  shareSecret?: string
   auditRetentionDays: number
 }
 
@@ -60,6 +61,8 @@ export function parseConfig(source: NodeJS.ProcessEnv = process.env): AppConfig 
   const host = env(source, 'HOST', '0.0.0.0')
   const rawAuthToken = source.AUTH_TOKEN
   const authToken = rawAuthToken || undefined
+  const rawShareSecret = source.SHARE_SECRET
+  const shareSecret = rawShareSecret || undefined
   const auditDaysRaw = env(source, 'AUDIT_RETENTION_DAYS', String(DEFAULT_AUDIT_RETENTION_DAYS))
   const auditDaysTrimmed = auditDaysRaw.trim()
   const auditRetentionDays = /^\d+$/.test(auditDaysTrimmed) ? Number(auditDaysTrimmed) : Number.NaN
@@ -106,5 +109,23 @@ export function parseConfig(source: NodeJS.ProcessEnv = process.env): AppConfig 
     }
   }
 
-  return { vaultRoot, snapshots, archiveDir, port, host, authToken, auditRetentionDays }
+  if (shareSecret !== undefined) {
+    if (shareSecret.trim() === '') {
+      throw new ConfigError('SHARE_SECRET 不能是纯空白字符')
+    }
+    if (shareSecret !== shareSecret.trim()) {
+      throw new ConfigError('SHARE_SECRET 不能包含首尾空白字符（否则会导致分享令牌不一致）')
+    }
+  }
+
+  return {
+    vaultRoot,
+    snapshots,
+    archiveDir,
+    port,
+    host,
+    authToken,
+    shareSecret,
+    auditRetentionDays,
+  }
 }

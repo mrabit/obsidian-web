@@ -44,10 +44,11 @@ src/vault.ts    纯函数式 vault 操作，所有守卫、YAML AST frontmatter 
 src/archive.ts  归档/取消归档纯移动操作（`archiveNote` / `unarchiveNote`），返回反链提醒并清理归档内空中间子目录
 src/trash.ts    回收站列举与还原（还原触发 onChange）
 src/events.ts   进程内 Vault 变更广播中心（VaultChangeHub）：MCP 即时推送 + 有 SSE 连接时按需轮询兜底 + 25s ping 心跳
-src/web.ts      纯只读 Web 静态服务、/api/notes（含 archivedCount/archiveDir）、/api/note（If-None-Match 304 + archived）、/api/search、/api/tags、/api/asset（附件白名单 + etag）、/api/backlinks、/api/graph（双视图 If-None-Match 304）、/api/events（SSE），各查询路由均支持 `includeArchived=1`
+src/share.ts    访客单篇分享令牌（HMAC-SHA256 截断 32 位 hex）与正文引用图片白名单提取
+src/web.ts      纯只读 Web 静态服务、/api/notes（含 archivedCount/archiveDir/shareEnabled）、/api/note（If-None-Match 304 + archived）、/api/share-link、/api/search、/api/tags、/api/asset（附件白名单 + etag）、/api/backlinks、/api/graph（双视图 If-None-Match 304）、/api/events（SSE），以及独立单前缀 /share/* 访客只读路由，各查询路由均支持 `includeArchived=1`
 src/mcp.ts      MCP 工具注册（18 个工具）与工具调用审计记录
 src/http.ts     无状态 Streamable HTTP（POST /mcp + GET /healthz + 只读 Web/SSE），含 /mcp 异常与 SDK 拦截兜底审计，包装 server.close() 防 SSE 挂起
-src/config.ts   环境变量解析与启动守卫（pathsOverlap / ARCHIVE_DIR / PORT / AUTH_TOKEN / AUDIT_RETENTION_DAYS）
+src/config.ts   环境变量解析与启动守卫（pathsOverlap / ARCHIVE_DIR / PORT / AUTH_TOKEN / SHARE_SECRET / AUDIT_RETENTION_DAYS）
 src/index.ts    服务入口
 web/            Web 预览器源码（Vite + React + TS + marked + highlight.js + DOMPurify），构建时打包进 dist/web/
 ```
@@ -94,9 +95,10 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 | `PORT`                 | `3000`       | 监听端口                                                                                            |
 | `HOST`                 | `0.0.0.0`    | 监听地址                                                                                            |
 | `AUTH_TOKEN`           | 无           | 设置后 `/mcp` 必须带 `Authorization: Bearer <token>`；不设则**完全不校验身份**                      |
+| `SHARE_SECRET`         | 无           | 设置后启用访客单篇分享（`HMAC-SHA256` 32 位 hex）；未设则 `/share/*` 与 `/api/share-link` 返 404    |
 | `AUDIT_RETENTION_DAYS` | `30`         | MCP 审计日志保留天数（`0–3650`），落盘于 `SNAPSHOT_DIR/audit/YYYY-MM-DD.jsonl`；`0` 表示仅写 stdout |
 
-`VAULT_PATH` 与 `SNAPSHOT_DIR` 在 `docker-compose.yml` 和 Dockerfile 的 `ENV` 中均有给定；`PORT` 仅在 Dockerfile 的 `ENV` 中设为 `3000`（compose 通过 `ports` 映射宿主机 `${HOST_BIND:-127.0.0.1}:${HOST_PORT:-3000}` 到容器 `:3000`）；`HOST` 两处都没设，走 `src/config.ts` 里的默认值 `0.0.0.0`，要改得往 compose 里加 `environment`。**`.env` 只影响 compose 变量插值**：`AUTH_TOKEN`、`HOST_BIND`（默认 `127.0.0.1`）、`HOST_PORT`（宿主机映射端口，默认 `3000`）、`VAULT_HOST_PATH`（宿主 vault 路径，默认 `./vault`）、`ARCHIVE_DIR`（留空默认 `Archive`）和 `AUDIT_RETENTION_DAYS`（留空默认 30，见 `.env.example`）。要改容器内的 vault 路径或进程监听配置，改 compose 文件。
+`VAULT_PATH` 与 `SNAPSHOT_DIR` 在 `docker-compose.yml` 和 Dockerfile 的 `ENV` 中均有给定；`PORT` 仅在 Dockerfile 的 `ENV` 中设为 `3000`（compose 通过 `ports` 映射宿主机 `${HOST_BIND:-127.0.0.1}:${HOST_PORT:-3000}` 到容器 `:3000`）；`HOST` 两处都没设，走 `src/config.ts` 里的默认值 `0.0.0.0`，要改得往 compose 里加 `environment`。**`.env` 只影响 compose 变量插值**：`AUTH_TOKEN`、`SHARE_SECRET`、`HOST_BIND`（默认 `127.0.0.1`）、`HOST_PORT`（宿主机映射端口，默认 `3000`）、`VAULT_HOST_PATH`（宿主 vault 路径，默认 `./vault`）、`ARCHIVE_DIR`（留空默认 `Archive`）和 `AUDIT_RETENTION_DAYS`（留空默认 30，见 `.env.example`）。要改容器内的 vault 路径或进程监听配置，改 compose 文件。
 
 ## 工具清单
 
@@ -132,7 +134,9 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 
 `AUTH_TOKEN` 存在时，所有 `/mcp` 和 `/mcp/` 请求必须带 `Authorization: Bearer <token>`（auth-scheme 大小写不敏感，按 RFC 7235），比较用 `timingSafeEqual`（定长比较，不泄漏前缀）。`/healthz` 始终免鉴权，供容器 HEALTHCHECK 用。
 
-Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/api/note`、`/api/search`、`/api/tags`、`/api/asset`、`/api/backlinks`、`/api/graph`、`/api/events`）**只提供只读查询、不暴露任何写入/快照/回收站能力**，暂不做独立鉴权，由外层反向代理网关负责访问控制。未知路径继续严格返回 `404`（不做 SPA fallback，笔记导航走 `/?note=...` 查询参数，全局图谱走 `/?view=graph`）。`/api/asset` 只按图片扩展名白名单放行（超 32MB 拒绝、SVG 带 CSP 沙箱、`name=` 搜索跳过保留目录与符号链接），白名单外的一律 404。
+Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/api/note`、`/api/share-link`、`/api/search`、`/api/tags`、`/api/asset`、`/api/backlinks`、`/api/graph`、`/api/events`）**只提供只读查询、不暴露任何写入/快照/回收站能力**，暂不做独立鉴权，由外层反向代理网关负责访问控制。未知路径继续严格返回 `404`（不做 SPA fallback，笔记导航走 `/?note=...` 查询参数，全局图谱走 `/?view=graph`）。`/api/asset` 只按图片扩展名白名单放行（超 32MB 拒绝、SVG 带 CSP 沙箱、`name=` 搜索跳过保留目录与符号链接），白名单外的一律 404。
+
+设置 `SHARE_SECRET` 后启用访客单篇分享路由（独立构建至 `dist/web/share/`，单前缀 `/share/` 即可被网关单独放行免登录，**切勿**放行 `/api/share-link`、`/api/*` 或 `/assets/*`）：`/share/<token>`、`/share/assets/*`、`/share/<token>/note`（剥离 frontmatter 与相对路径，仅返 `title`/`content`/`etag`）与 `/share/<token>/asset`（仅放行正文实际引用的图片），全部响应附带 `X-Robots-Tag: noindex, nofollow` 与 `Referrer-Policy: no-referrer`。
 
 没设 `AUTH_TOKEN` 时服务**不做任何校验**——任何能访问宿主机映射端口（`${HOST_PORT:-3000}`）的机器都能读写删整个 vault。启动日志会明确打印 `(auth: NONE)` 警告。token 放在仓库根的 `.env`（已 gitignore，权限 600），由 compose 的 `AUTH_TOKEN=${AUTH_TOKEN:-}` 注入。
 
@@ -151,7 +155,7 @@ Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/ap
 ```json
 {
   "status": "ok",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "tools": 18,
   "uptimeSeconds": 120
 }

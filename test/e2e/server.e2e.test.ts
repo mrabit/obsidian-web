@@ -21,6 +21,7 @@ const SERVER_ENV_KEYS = [
   'HOST',
   'PORT',
   'AUTH_TOKEN',
+  'SHARE_SECRET',
   'AUDIT_RETENTION_DAYS',
 ] as const
 
@@ -669,6 +670,70 @@ test('E2E：自定义 ARCHIVE_DIR 下 MCP 归档/取消归档与 Web 只读 API 
     } finally {
       await client.close()
     }
+  } finally {
+    await proc?.stop()
+    sb.cleanup()
+  }
+})
+
+test('E2E：SHARE_SECRET 启用单前缀 /share/ 访客分享页与静态资源隔离', async () => {
+  const sb = makeSandbox()
+  let proc: RunningProcess | undefined
+  try {
+    sb.write(
+      'posts/public-demo.md',
+      [
+        '---',
+        'secret: hidden-meta',
+        '---',
+        '# 公开示例',
+        '',
+        '包含 [[私有笔记]] 和 #私有标签',
+      ].join('\n'),
+    )
+    sb.write('私有笔记.md', '# 不能被访客访问')
+
+    proc = await startDistServer({
+      VAULT_PATH: sb.vault,
+      SNAPSHOT_DIR: sb.snapshots,
+      HOST: '127.0.0.1',
+      PORT: '0',
+      AUTH_TOKEN: 'e2e-token',
+      SHARE_SECRET: 'e2e-share-secret',
+    })
+
+    const notesRes = await fetch(`${proc.baseUrl}/api/notes`)
+    const notesJson = (await notesRes.json()) as { shareEnabled: boolean }
+    assert.equal(notesJson.shareEnabled, true)
+
+    const linkRes = await fetch(`${proc.baseUrl}/api/share-link?path=posts/public-demo.md`)
+    assert.equal(linkRes.status, 200)
+    const { token, urlPath } = (await linkRes.json()) as { token: string; urlPath: string }
+    assert.equal(urlPath, `/share/${token}`)
+
+    // 访客页 HTML 及所有引用的静态资源全部位于 /share/assets/ 下
+    const pageRes = await fetch(`${proc.baseUrl}${urlPath}`)
+    assert.equal(pageRes.status, 200)
+    assert.equal(pageRes.headers.get('referrer-policy'), 'no-referrer')
+    assert.equal(pageRes.headers.get('x-robots-tag'), 'noindex, nofollow')
+    const html = await pageRes.text()
+    const assetRefs = [...html.matchAll(/(?:src|href)="(\/[^"]+)"/g)].map((m) => m[1])
+    assert.ok(assetRefs.length > 0, 'share HTML 应引用打包资源')
+    const baseUrl = proc.baseUrl
+    for (const ref of assetRefs) {
+      assert.ok(ref.startsWith('/share/assets/'), `分享页资源必须位于 /share/assets/ 下: ${ref}`)
+      const assetRes = await fetch(`${baseUrl}${ref}`)
+      assert.equal(assetRes.status, 200, `资源应可加载: ${ref}`)
+      assert.equal(assetRes.headers.get('referrer-policy'), 'no-referrer')
+    }
+
+    const noteRes = await fetch(`${proc.baseUrl}/share/${token}/note`)
+    assert.equal(noteRes.status, 200)
+    const noteBody = (await noteRes.json()) as Record<string, unknown>
+    assert.deepEqual(Object.keys(noteBody).sort(), ['content', 'etag', 'title'])
+    assert.equal(noteBody.title, 'public-demo')
+    assert.ok(!String(noteBody.content).includes('hidden-meta'))
+    assert.ok(String(noteBody.content).includes('# 公开示例'))
   } finally {
     await proc?.stop()
     sb.cleanup()

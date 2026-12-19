@@ -90,6 +90,32 @@ test('parseConfig 校验 PORT、AUTH_TOKEN 与目录重叠守卫', () => {
       )
     }
 
+    // SHARE_SECRET 可选；设值后禁止纯空白或首尾空白
+    assert.equal(
+      parseConfig({ VAULT_PATH: sb.vault, SNAPSHOT_DIR: sb.snapshots }).shareSecret,
+      undefined,
+    )
+    assert.equal(
+      parseConfig({
+        VAULT_PATH: sb.vault,
+        SNAPSHOT_DIR: sb.snapshots,
+        SHARE_SECRET: 'share-secret-123',
+      }).shareSecret,
+      'share-secret-123',
+    )
+    for (const badShareSecret of ['   ', ' share', 'share\n']) {
+      assert.throws(
+        () =>
+          parseConfig({
+            VAULT_PATH: sb.vault,
+            SNAPSHOT_DIR: sb.snapshots,
+            SHARE_SECRET: badShareSecret,
+          }),
+        ConfigError,
+        `SHARE_SECRET=${JSON.stringify(badShareSecret)}`,
+      )
+    }
+
     // 尚不存在的 vault 目录
     assert.throws(
       () =>

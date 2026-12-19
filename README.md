@@ -1,6 +1,6 @@
 # obsidian-web
 
-![Version](https://img.shields.io/badge/version-1.7.0-6c5ce7)
+![Version](https://img.shields.io/badge/version-1.8.0-6c5ce7)
 ![License](https://img.shields.io/badge/license-MIT-2ea44f)
 ![Node](https://img.shields.io/badge/node-%3E%3D22.5-339933)
 ![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-0284c7)
@@ -108,39 +108,44 @@ curl http://127.0.0.1:3000/healthz
 
 ## 环境变量
 
-| 变量                   | 默认值       | 说明                                                                                            |
-| ---------------------- | ------------ | ----------------------------------------------------------------------------------------------- |
-| `HOST_BIND`            | `127.0.0.1`  | 仅 Docker Compose `.env` 插值用：宿主机绑定地址（需跨机直连时可设 `0.0.0.0`）                   |
-| `HOST_PORT`            | `3000`       | 仅 Docker Compose `.env` 插值用：宿主机映射端口（映射到容器 `:3000`）                           |
-| `VAULT_HOST_PATH`      | `./vault`    | 仅 Docker Compose `.env` 插值用：宿主机 Vault 路径（挂载至容器 `/vault`）                       |
-| `VAULT_PATH`           | `/vault`     | 进程内 Vault 根目录，不存在则启动失败                                                           |
-| `SNAPSHOT_DIR`         | `/snapshots` | 快照、回收站与审计日志目录，**必须位于 Vault 之外**                                             |
-| `ARCHIVE_DIR`          | `Archive`    | Vault 内归档目录名（相对 Vault 根，可设为 `归档` 等，支持多层相对路径，禁止保留目录与软链逃逸） |
-| `PORT`                 | `3000`       | 进程监听端口（容器内默认固定 `3000`，本地非 Docker 启动时可直接修改）                           |
-| `HOST`                 | `0.0.0.0`    | 进程监听地址                                                                                    |
-| `AUTH_TOKEN`           | 无           | 设置后 `/mcp` 与 `/mcp/` 强制校验 `Authorization: Bearer <token>`；未设则不校验身份             |
-| `AUDIT_RETENTION_DAYS` | `30`         | MCP 审计日志保留天数（`0–3650`）；落盘于 `SNAPSHOT_DIR/audit/YYYY-MM-DD.jsonl`，`0` 仅写 stdout |
+| 变量                   | 默认值       | 说明                                                                                                |
+| ---------------------- | ------------ | --------------------------------------------------------------------------------------------------- |
+| `HOST_BIND`            | `127.0.0.1`  | 仅 Docker Compose `.env` 插值用：宿主机绑定地址（需跨机直连时可设 `0.0.0.0`）                       |
+| `HOST_PORT`            | `3000`       | 仅 Docker Compose `.env` 插值用：宿主机映射端口（映射到容器 `:3000`）                               |
+| `VAULT_HOST_PATH`      | `./vault`    | 仅 Docker Compose `.env` 插值用：宿主机 Vault 路径（挂载至容器 `/vault`）                           |
+| `VAULT_PATH`           | `/vault`     | 进程内 Vault 根目录，不存在则启动失败                                                               |
+| `SNAPSHOT_DIR`         | `/snapshots` | 快照、回收站与审计日志目录，**必须位于 Vault 之外**                                                 |
+| `ARCHIVE_DIR`          | `Archive`    | Vault 内归档目录名（相对 Vault 根，可设为 `归档` 等，支持多层相对路径，禁止保留目录与软链逃逸）     |
+| `PORT`                 | `3000`       | 进程监听端口（容器内默认固定 `3000`，本地非 Docker 启动时可直接修改）                               |
+| `HOST`                 | `0.0.0.0`    | 进程监听地址                                                                                        |
+| `AUTH_TOKEN`           | 无           | 设置后 `/mcp` 与 `/mcp/` 强制校验 `Authorization: Bearer <token>`；未设则不校验身份                 |
+| `SHARE_SECRET`         | 无           | 设置后启用访客单篇分享（`HMAC-SHA256` 前 32 位 hex）；未设则 `/share/*` 与 `/api/share-link` 返 404 |
+| `AUDIT_RETENTION_DAYS` | `30`         | MCP 审计日志保留天数（`0–3650`）；落盘于 `SNAPSHOT_DIR/audit/YYYY-MM-DD.jsonl`，`0` 仅写 stdout     |
 
-> Docker Compose 模式下，`.env` 仅参与 `HOST_BIND`、`HOST_PORT`、`VAULT_HOST_PATH`、`ARCHIVE_DIR`、`AUTH_TOKEN`、`AUDIT_RETENTION_DAYS` 六个变量的插值；容器默认启用 `init`、`read_only`、`cap_drop: ALL`、`no-new-privileges` 与 JSON 日志轮转（Linux/NAS 按需在 `docker-compose.yml` 取消注释 `user` 映射宿主机 UID:GID）。修改容器内路径或进程监听配置请直接调整 `docker-compose.yml`。
+> Docker Compose 模式下，`.env` 仅参与 `HOST_BIND`、`HOST_PORT`、`VAULT_HOST_PATH`、`ARCHIVE_DIR`、`AUTH_TOKEN`、`SHARE_SECRET`、`AUDIT_RETENTION_DAYS` 七个变量的插值；容器默认启用 `init`、`read_only`、`cap_drop: ALL`、`no-new-privileges` 与 JSON 日志轮转（Linux/NAS 按需在 `docker-compose.yml` 取消注释 `user` 映射宿主机 UID:GID）。修改容器内路径或进程监听配置请直接调整 `docker-compose.yml`。
 
 <details>
 <summary><strong>HTTP 路由与只读 API</strong></summary>
 
-| 路径                            | 方法   | 说明                                                                                                |
-| ------------------------------- | ------ | --------------------------------------------------------------------------------------------------- |
-| `/`、`/index.html`、`/assets/*` | `GET`  | 只读 Web 预览器静态资源（笔记导航 `/?note=<path>`，全局图谱 `/?view=graph`）                        |
-| `/api/notes`                    | `GET`  | 列出 Vault 笔记元数据（默认排除归档，支持 `includeArchived=1`，附 `archivedCount` 与 `archiveDir`） |
-| `/api/note?path=...`            | `GET`  | 读取单篇笔记内容、Frontmatter、ETag 与 `archived` 标记（直链可读归档，支持 `If-None-Match` 304）    |
-| `/api/search?q=...`             | `GET`  | 字面量全文或路径搜索（支持 `mode=content\|path`、`ignoreCase=0`、`includeArchived=1`）              |
-| `/api/tags`                     | `GET`  | 全库标签倒排索引（支持 `includeArchived=1`），带盘上签名缓存                                        |
-| `/api/tags?tag=...`             | `GET`  | 按标签展开笔记路径，父标签命中自身与所有 `parent/child` 子标签（支持 `includeArchived=1`）          |
-| `/api/asset?path=...`           | `GET`  | 只读读取 vault 内附件（图片扩展名白名单 + 32MB 上限 + etag 协商缓存）                               |
-| `/api/asset?name=...`           | `GET`  | 按文件名全库搜索附件（服务 `![[a.png]]` 嵌入；跳过保留目录与符号链接）                              |
-| `/api/backlinks?path=...`       | `GET`  | 列出指向该笔记的反向链接（双链、嵌入与站内 markdown 相对链接，支持 `includeArchived=1`）            |
-| `/api/graph`                    | `GET`  | 全库关系图谱（支持 `includeArchived=1` 双视图独立 `If-None-Match` 304）                             |
-| `/api/events`                   | `GET`  | SSE 实时变更事件流（`ready` / `change` / `ping`）                                                   |
-| `/mcp`、`/mcp/`                 | `POST` | 无状态 Streamable HTTP MCP 端点（配置 `AUTH_TOKEN` 时强制 Bearer 鉴权）                             |
-| `/healthz`                      | `GET`  | 免鉴权健康检查（返回状态、版本号、工具数与运行时长）                                                |
+| 路径                            | 方法   | 说明                                                                                                                |
+| ------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------- |
+| `/`、`/index.html`、`/assets/*` | `GET`  | 只读 Web 预览器静态资源（笔记导航 `/?note=<path>`，全局图谱 `/?view=graph`）                                        |
+| `/api/notes`                    | `GET`  | 列出 Vault 笔记元数据（默认排除归档，支持 `includeArchived=1`，附 `archivedCount`、`archiveDir` 与 `shareEnabled`） |
+| `/api/share-link?path=...`      | `GET`  | 生成单篇访客分享链接（仅启用 `SHARE_SECRET` 时可用；请勿在网关对该路径免鉴权）                                      |
+| `/share/<token>`                | `GET`  | 访客单篇只读页（独立 `/share/assets/*` 资源，无侧栏/搜索/双链跳转，附 `noindex` 与 `no-referrer`）                  |
+| `/share/<token>/note`           | `GET`  | 访客单篇脱敏正文（仅返 `title`、`content`、`etag`，剥离 frontmatter 与路径，支持 `If-None-Match` 304）              |
+| `/share/<token>/asset?...`      | `GET`  | 访客图片只读入口（仅放行该篇正文实际引用的图片，其余返 404）                                                        |
+| `/api/note?path=...`            | `GET`  | 读取单篇笔记内容、Frontmatter、ETag 与 `archived` 标记（直链可读归档，支持 `If-None-Match` 304）                    |
+| `/api/search?q=...`             | `GET`  | 字面量全文或路径搜索（支持 `mode=content\|path`、`ignoreCase=0`、`includeArchived=1`）                              |
+| `/api/tags`                     | `GET`  | 全库标签倒排索引（支持 `includeArchived=1`），带盘上签名缓存                                                        |
+| `/api/tags?tag=...`             | `GET`  | 按标签展开笔记路径，父标签命中自身与所有 `parent/child` 子标签（支持 `includeArchived=1`）                          |
+| `/api/asset?path=...`           | `GET`  | 只读读取 vault 内附件（图片扩展名白名单 + 32MB 上限 + etag 协商缓存）                                               |
+| `/api/asset?name=...`           | `GET`  | 按文件名全库搜索附件（服务 `![[a.png]]` 嵌入；跳过保留目录与符号链接）                                              |
+| `/api/backlinks?path=...`       | `GET`  | 列出指向该笔记的反向链接（双链、嵌入与站内 markdown 相对链接，支持 `includeArchived=1`）                            |
+| `/api/graph`                    | `GET`  | 全库关系图谱（支持 `includeArchived=1` 双视图独立 `If-None-Match` 304）                                             |
+| `/api/events`                   | `GET`  | SSE 实时变更事件流（`ready` / `change` / `ping`）                                                                   |
+| `/mcp`、`/mcp/`                 | `POST` | 无状态 Streamable HTTP MCP 端点（配置 `AUTH_TOKEN` 时强制 Bearer 鉴权）                                             |
+| `/healthz`                      | `GET`  | 免鉴权健康检查（返回状态、版本号、工具数与运行时长）                                                                |
 
 </details>
 
@@ -154,7 +159,7 @@ npm install
 # 终端 1：启动后端服务（默认监听 :3000）
 VAULT_PATH=/path/to/your/vault SNAPSHOT_DIR=/tmp/obsidian-snapshots npm run dev
 
-# 终端 2：启动 Vite 前端开发服（带 HMR，自动代理 /api /mcp /healthz 到 :3000）
+# 终端 2：启动 Vite 前端开发服（带 HMR，自动代理 /api /mcp /healthz /share 到 :3000）
 npm run dev:web
 ```
 

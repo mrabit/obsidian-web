@@ -8,23 +8,44 @@ import {
   type Stats,
 } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { extname, join } from 'node:path'
+import { basename, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isArchivedPath } from './archive-paths.ts'
 import { findBacklinks } from './backlinks.ts'
 import type { VaultChangeHub } from './events.ts'
 import { buildVaultGraphSerialized } from './graph.ts'
 import { etagOf, etagOfBytes } from './hash.ts'
+import { resolveVaultAssetPath, resolveWikiAssetPath } from './note-links.ts'
 import { isExcluded, resolveNotePath, resolveWithin, VaultPathError } from './paths.ts'
 import { SearchAbortedError, searchNotes } from './search.ts'
+import {
+  findCanonicalNotePath,
+  getAllowedShareAssets,
+  resolveShareToken,
+  shareTokenOf,
+} from './share.ts'
 import { buildTagIndex, expandTagPaths } from './tags.ts'
 import { normalizeTagQuery } from './tag-syntax.ts'
-import { VaultError, archiveDirOf, listNotes, readNote, type VaultCtx } from './vault.ts'
+import {
+  VaultError,
+  archiveDirOf,
+  extractFrontmatter,
+  listNotes,
+  readNote,
+  type VaultCtx,
+} from './vault.ts'
 
 export interface WebHandlerOptions {
   ctx: VaultCtx
   hub: VaultChangeHub
   webDir?: string
+  shareSecret?: string
+}
+
+const SHARE_ROUTE_RE = /^\/share\/([a-f0-9]{32})(?:\/(note|asset)|\/)?$/
+const SHARE_HEADERS: Record<string, string> = {
+  'x-robots-tag': 'noindex, nofollow',
+  'referrer-policy': 'no-referrer',
 }
 
 const SAFE_ASSET_NAME_RE = /^[a-zA-Z0-9._-]+$/
@@ -66,8 +87,12 @@ function sendJson(
   res.end(JSON.stringify(body))
 }
 
-function sendMethodNotAllowed(res: ServerResponse, allow: string): void {
-  res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8', allow })
+function sendMethodNotAllowed(
+  res: ServerResponse,
+  allow: string,
+  extraHeaders: Record<string, string> = {},
+): void {
+  res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8', allow, ...extraHeaders })
   res.end('method not allowed')
 }
 
@@ -89,17 +114,18 @@ function serveStaticFile(
   cacheControl: string,
   headOnly: boolean,
   missingStatus = 404,
+  extraHeaders: Record<string, string> = {},
 ): void {
   let st: Stats
   try {
     st = statSync(absPath)
   } catch {
-    res.writeHead(missingStatus, { 'content-type': 'text/plain; charset=utf-8' })
+    res.writeHead(missingStatus, { 'content-type': 'text/plain; charset=utf-8', ...extraHeaders })
     res.end(missingStatus === 503 ? 'web assets not built (run npm run build)' : 'not found')
     return
   }
   if (!st.isFile()) {
-    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...extraHeaders })
     res.end('not found')
     return
   }
@@ -110,6 +136,7 @@ function serveStaticFile(
     res.writeHead(304, {
       etag: etagHeader,
       'cache-control': cacheControl,
+      ...extraHeaders,
     })
     res.end()
     return
@@ -122,6 +149,7 @@ function serveStaticFile(
       'content-length': String(st.size),
       'cache-control': cacheControl,
       etag: etagHeader,
+      ...extraHeaders,
     })
     res.end()
     return
@@ -130,7 +158,7 @@ function serveStaticFile(
   try {
     buf = readFileSync(absPath)
   } catch {
-    res.writeHead(missingStatus, { 'content-type': 'text/plain; charset=utf-8' })
+    res.writeHead(missingStatus, { 'content-type': 'text/plain; charset=utf-8', ...extraHeaders })
     res.end(missingStatus === 503 ? 'web assets unavailable' : 'not found')
     return
   }
@@ -139,8 +167,46 @@ function serveStaticFile(
     'content-length': String(buf.length),
     'cache-control': cacheControl,
     etag: etagHeader,
+    ...extraHeaders,
   })
   res.end(buf)
+}
+
+function serveStaticAssetFromDir(
+  req: IncomingMessage,
+  res: ServerResponse,
+  rawName: string,
+  assetsDir: string,
+  headOnly: boolean,
+  extraHeaders: Record<string, string> = {},
+): void {
+  if (!rawName || rawName.includes('/')) {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...extraHeaders })
+    res.end('not found')
+    return
+  }
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(rawName)
+  } catch {
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', ...extraHeaders })
+    res.end('bad request')
+    return
+  }
+  if (
+    !SAFE_ASSET_NAME_RE.test(decoded) ||
+    decoded === '.' ||
+    decoded === '..' ||
+    decoded.includes('..')
+  ) {
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', ...extraHeaders })
+    res.end('bad request')
+    return
+  }
+  const cacheControl = HASHED_ASSET_RE.test(decoded)
+    ? 'public, max-age=31536000, immutable'
+    : 'no-cache'
+  serveStaticFile(req, res, join(assetsDir, decoded), cacheControl, headOnly, 404, extraHeaders)
 }
 
 function formatSseMessage(event: string, data: unknown): string {
@@ -336,9 +402,10 @@ function serveVaultAsset(
   res: ServerResponse,
   abs: string | null,
   headOnly: boolean,
+  extraHeaders: Record<string, string> = {},
 ): void {
   const notFound = (): void => {
-    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...extraHeaders })
     res.end('not found')
   }
   if (!abs) {
@@ -364,7 +431,7 @@ function serveVaultAsset(
     return
   }
   if (st.size > MAX_ASSET_BYTES) {
-    res.writeHead(413, { 'content-type': 'text/plain; charset=utf-8' })
+    res.writeHead(413, { 'content-type': 'text/plain; charset=utf-8', ...extraHeaders })
     res.end('asset too large')
     return
   }
@@ -382,7 +449,7 @@ function serveVaultAsset(
   }
   const inm = req.headers['if-none-match']
   if (etagMatchesHeader(typeof inm === 'string' ? inm : undefined, etag)) {
-    res.writeHead(304, { etag: `"${etag}"`, 'cache-control': 'no-cache' })
+    res.writeHead(304, { etag: `"${etag}"`, 'cache-control': 'no-cache', ...extraHeaders })
     res.end()
     return
   }
@@ -402,6 +469,7 @@ function serveVaultAsset(
     'cache-control': 'no-cache',
     etag: `"${etag}"`,
     'x-content-type-options': 'nosniff',
+    ...extraHeaders,
   }
   if (ext === '.svg') {
     // 直接导航到 SVG 时其中的脚本会在同源执行；CSP + sandbox 隔离为 opaque origin 且只允许作为图片渲染
@@ -448,34 +516,188 @@ export async function handleWebRequest(
       sendMethodNotAllowed(res, 'GET, HEAD')
       return true
     }
-    const rawName = pathname.slice('/assets/'.length)
-    if (!rawName || rawName.includes('/')) {
-      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    serveStaticAssetFromDir(
+      req,
+      res,
+      pathname.slice('/assets/'.length),
+      join(webDir, 'assets'),
+      method === 'HEAD',
+    )
+    return true
+  }
+
+  if (pathname === '/share' || pathname.startsWith('/share/')) {
+    if (!opts.shareSecret) return false
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendMethodNotAllowed(res, 'GET, HEAD', SHARE_HEADERS)
+      return true
+    }
+    const headOnly = method === 'HEAD'
+    if (pathname.startsWith('/share/assets/')) {
+      serveStaticAssetFromDir(
+        req,
+        res,
+        pathname.slice('/share/assets/'.length),
+        join(webDir, 'share', 'assets'),
+        headOnly,
+        SHARE_HEADERS,
+      )
+      return true
+    }
+    const match = SHARE_ROUTE_RE.exec(pathname)
+    if (!match) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...SHARE_HEADERS })
       res.end('not found')
       return true
     }
-    let decoded: string
-    try {
-      decoded = decodeURIComponent(rawName)
-    } catch {
-      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
-      res.end('bad request')
+    const token = match[1]
+    const subroute = match[2]
+    const notePath = resolveShareToken(opts.ctx, opts.shareSecret, token)
+    if (!notePath) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...SHARE_HEADERS })
+      res.end('not found')
       return true
     }
+    if (!subroute) {
+      serveStaticFile(
+        req,
+        res,
+        join(webDir, 'share', 'share.html'),
+        'no-cache',
+        headOnly,
+        503,
+        SHARE_HEADERS,
+      )
+      return true
+    }
+    if (subroute === 'note') {
+      let note
+      try {
+        note = readNote(opts.ctx, notePath)
+      } catch (err) {
+        if (err instanceof VaultPathError || err instanceof VaultError) {
+          res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...SHARE_HEADERS })
+          res.end('not found')
+          return true
+        }
+        throw err
+      }
+      // 剥离 frontmatter，仅下发去目录的文件名标题与正文，不泄露 vault 相对路径及元数据
+      const body = extractFrontmatter(note.content ?? '').rest
+      const etag = etagOf(body)
+      const etagHeader = `"${etag}"`
+      const inm = req.headers['if-none-match']
+      if (etagMatchesHeader(typeof inm === 'string' ? inm : undefined, etag)) {
+        res.writeHead(304, { etag: etagHeader, 'cache-control': 'no-store', ...SHARE_HEADERS })
+        res.end()
+        return true
+      }
+      const title = basename(note.path).replace(/\.md$/i, '')
+      sendJson(res, 200, { title, content: body, etag }, headOnly, {
+        etag: etagHeader,
+        ...SHARE_HEADERS,
+      })
+      return true
+    }
+    // subroute === 'asset'：仅放行当前正文实际引用的图片（白名单按 note-index revision 懒缓存）
+    const pathParam = url.searchParams.get('path')
+    const nameParam = url.searchParams.get('name')
+    if ((pathParam === null) === (nameParam === null)) {
+      sendJson(res, 400, { error: 'path 与 name 必须二选一' }, headOnly, SHARE_HEADERS)
+      return true
+    }
+    const allowed = getAllowedShareAssets(opts.ctx, notePath)
+    if (!allowed) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', ...SHARE_HEADERS })
+      res.end('not found')
+      return true
+    }
+    if (nameParam !== null) {
+      const rawName = nameParam.trim().replace(/\\/g, '/')
+      if (!rawName || rawName.includes('/') || rawName.includes('\0')) {
+        sendJson(res, 400, { error: 'name 只能是文件名，不含路径' }, headOnly, SHARE_HEADERS)
+        return true
+      }
+      if (
+        !allowed.names.has(rawName.toLowerCase()) ||
+        !ASSET_CONTENT_TYPES[extname(rawName).toLowerCase()]
+      ) {
+        serveVaultAsset(req, res, null, headOnly, SHARE_HEADERS)
+        return true
+      }
+      serveVaultAsset(
+        req,
+        res,
+        findAssetByName(opts.ctx.root, rawName, archiveDirOf(opts.ctx)),
+        headOnly,
+        SHARE_HEADERS,
+      )
+      return true
+    }
+    const kindParam = url.searchParams.get('kind')
+    const resolved =
+      kindParam === 'wiki'
+        ? resolveWikiAssetPath(pathParam as string, notePath)
+        : resolveVaultAssetPath(pathParam as string, notePath)
     if (
-      !SAFE_ASSET_NAME_RE.test(decoded) ||
-      decoded === '.' ||
-      decoded === '..' ||
-      decoded.includes('..')
+      !resolved ||
+      !allowed.paths.has(resolved) ||
+      !ASSET_CONTENT_TYPES[extname(resolved).toLowerCase()]
     ) {
-      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
-      res.end('bad request')
+      serveVaultAsset(req, res, null, headOnly, SHARE_HEADERS)
       return true
     }
-    const cacheControl = HASHED_ASSET_RE.test(decoded)
-      ? 'public, max-age=31536000, immutable'
-      : 'no-cache'
-    serveStaticFile(req, res, join(webDir, 'assets', decoded), cacheControl, method === 'HEAD', 404)
+    let abs: string
+    try {
+      abs = resolveWithin(opts.ctx.root, resolved, { checkExcluded: true })
+    } catch {
+      serveVaultAsset(req, res, null, headOnly, SHARE_HEADERS)
+      return true
+    }
+    serveVaultAsset(req, res, abs, headOnly, SHARE_HEADERS)
+    return true
+  }
+
+  if (pathname === '/api/share-link') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendMethodNotAllowed(res, 'GET, HEAD')
+      return true
+    }
+    if (!opts.shareSecret) {
+      sendJson(res, 404, { error: '未启用分享功能' }, method === 'HEAD')
+      return true
+    }
+    const relPath = url.searchParams.get('path')
+    if (!relPath || !relPath.trim()) {
+      sendJson(res, 400, { error: '缺少 path 参数' }, method === 'HEAD')
+      return true
+    }
+    try {
+      const { rel, abs } = resolveNotePath(opts.ctx.root, relPath)
+      let st: Stats | null = null
+      try {
+        st = lstatSync(abs)
+      } catch {
+        // missing file handled below
+      }
+      if (!st || st.isSymbolicLink() || !st.isFile()) {
+        sendJson(res, 404, { error: `笔记不存在: ${rel}` }, method === 'HEAD')
+        return true
+      }
+      const canonicalRel = findCanonicalNotePath(opts.ctx, rel)
+      if (!canonicalRel) {
+        sendJson(res, 404, { error: `笔记不存在: ${rel}` }, method === 'HEAD')
+        return true
+      }
+      const token = shareTokenOf(canonicalRel, opts.shareSecret)
+      sendJson(res, 200, { token, urlPath: `/share/${token}` }, method === 'HEAD')
+    } catch (err) {
+      if (err instanceof VaultPathError || err instanceof VaultError) {
+        sendJson(res, 400, { error: err.message }, method === 'HEAD')
+        return true
+      }
+      throw err
+    }
     return true
   }
 
@@ -501,7 +723,13 @@ export async function handleWebRequest(
       sendJson(
         res,
         200,
-        { notes, total: notes.length, archivedCount, archiveDir },
+        {
+          notes,
+          total: notes.length,
+          archivedCount,
+          archiveDir,
+          shareEnabled: Boolean(opts.shareSecret),
+        },
         method === 'HEAD',
       )
     } catch (err) {

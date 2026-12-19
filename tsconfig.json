@@ -16,5 +16,5 @@
     "allowSyntheticDefaultImports": true
   },
   "include": ["*.ts", "src/**/*.ts", "test/**/*.ts", "web/src/**/*.ts", "web/src/**/*.tsx"],
-  "exclude": ["node_modules", "dist", "web/src/main.tsx"]
+  "exclude": ["node_modules", "dist", "web/src/main.tsx", "web/src/share-main.tsx"]
 }

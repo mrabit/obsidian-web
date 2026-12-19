@@ -10,6 +10,12 @@ export interface FetchNotesResult {
   notes: NoteListItem[]
   archivedCount: number
   archiveDir: string
+  shareEnabled: boolean
+}
+
+export interface ShareLinkResult {
+  token: string
+  urlPath: string
 }
 
 export interface NoteHeading {
@@ -270,6 +276,7 @@ export async function fetchNotesOverview(opts?: {
     notes: NoteListItem[]
     archivedCount?: unknown
     archiveDir?: unknown
+    shareEnabled?: unknown
   }
   return {
     notes: data.notes,
@@ -278,7 +285,26 @@ export async function fetchNotesOverview(opts?: {
       typeof data.archiveDir === 'string' && data.archiveDir
         ? data.archiveDir
         : DEFAULT_ARCHIVE_DIR,
+    shareEnabled: data.shareEnabled === true,
   }
+}
+
+export async function fetchShareLink(path: string, signal?: AbortSignal): Promise<ShareLinkResult> {
+  const res = await fetch(`/api/share-link?path=${encodeURIComponent(path)}`, {
+    cache: 'no-store',
+    signal,
+  })
+  if (!res.ok) {
+    let msg = `生成分享链接失败 (${res.status})`
+    try {
+      const err = (await res.json()) as { error?: unknown }
+      if (typeof err.error === 'string' && err.error) msg = err.error
+    } catch {
+      // ignore non-json error
+    }
+    throw new Error(msg)
+  }
+  return (await res.json()) as ShareLinkResult
 }
 
 export async function fetchNotes(signal?: AbortSignal): Promise<NoteListItem[]> {

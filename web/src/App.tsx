@@ -181,6 +181,7 @@ export function App() {
   showArchivedRef.current = showArchived
   const [archivedCount, setArchivedCount] = useState(0)
   const [archiveDir, setArchiveDir] = useState(DEFAULT_ARCHIVE_DIR)
+  const [shareEnabled, setShareEnabled] = useState(false)
   // 首次加载失败时的错误态（已有数据后后台刷新失败只记日志，不打断浏览）
   const [notesError, setNotesError] = useState<string | null>(null)
   const hasNotesRef = useRef(false)
@@ -742,12 +743,14 @@ export function App() {
         notes: nextNotes,
         archivedCount: nextArchivedCount,
         archiveDir: nextArchiveDir,
+        shareEnabled: nextShareEnabled,
       } = await fetchNotesOverview({ includeArchived: showArchivedRef.current })
       if (!listGuardRef.current.isCurrent(token)) {
         return { ok: true, pathsChanged: false, metaChanged: false }
       }
       setArchivedCount(nextArchivedCount)
       setArchiveDir(nextArchiveDir)
+      setShareEnabled(nextShareEnabled)
       const nextPathSig = nextNotes.map((n) => n.path).join('\0')
       const nextListSig = nextNotes.map((n) => `${n.path}\0${n.bytes}\0${n.mtime}`).join('\n')
       const pathsChanged = nextPathSig !== lastPathSigRef.current
@@ -1231,6 +1234,7 @@ export function App() {
         onScroll={handleReaderScroll}
         leftExpanded={!effectiveLeftCollapsed}
         rightExpanded={!effectiveRightCollapsed}
+        shareEnabled={shareEnabled}
         onToggleLeft={() => {
           if (isMobile) setMobileDrawer((d) => (d === 'left' ? 'none' : 'left'))
           else setLeftCollapsed((v) => !v)

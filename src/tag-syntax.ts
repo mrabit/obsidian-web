@@ -126,7 +126,9 @@ function splitWikiInner(inner: string): {
  * 建 marked inline extension。必须返回普通对象字面量——marked 通过 `ext.name` 等字段
  * 直接识别扩展；把同类对象抽成带类型注解的导出后行为会变，所以统一走工厂函数。
  */
-export function createTagExtension(): TokenizerAndRendererExtension {
+export function createTagExtension(
+  renderTag?: (tag: string, raw: string) => string,
+): TokenizerAndRendererExtension {
   return {
     name: 'tag',
     level: 'inline',
@@ -151,10 +153,11 @@ export function createTagExtension(): TokenizerAndRendererExtension {
     },
     renderer(token: Token) {
       const { tag } = token as SigilTagToken
+      const raw = String((token as Tokens.Generic).raw)
+      if (renderTag) return renderTag(tag, raw)
       const encoded = encodeURIComponent(tag)
       const escaped = escapeHtmlAttr(tag)
       // 显示原始文本（含用户写的尾随 `/`），但链接与 data-tag 用规范化后的名字
-      const raw = (token as Tokens.Generic).raw
       const shown = escapeHtmlAttr(raw)
       return (
         `<a class="tag-pill" href="/?tag=${encoded}" data-tag="${escaped}"` +

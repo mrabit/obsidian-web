@@ -1,17 +1,25 @@
 import {
-  Component,
-  Fragment,
-  Suspense,
-  lazy,
   useCallback,
   useEffect,
   useMemo,
   useRef,
+  useState,
   type MouseEvent,
   type ReactNode,
   type RefObject,
+  Component,
+  Fragment,
+  Suspense,
+  lazy,
 } from 'react'
-import type { BacklinkItem, NoteListItem, NotePayload, VaultGraphPayload } from '../api.ts'
+import {
+  fetchShareLink,
+  type BacklinkItem,
+  type NoteListItem,
+  type NotePayload,
+  type VaultGraphPayload,
+} from '../api.ts'
+import { copyTextWithFallback } from '../clipboard.ts'
 import { slugifyHeading } from '../markdown.ts'
 import type { FrontmatterHighlight } from '../searchHighlight.ts'
 import type { SyncStatus } from '../sync.ts'
@@ -102,6 +110,7 @@ export interface NoteViewProps {
   onScroll: () => void
   leftExpanded?: boolean
   rightExpanded?: boolean
+  shareEnabled?: boolean
   onToggleLeft: () => void
   onToggleRight: () => void
   onToggleGraph: () => void
@@ -157,31 +166,6 @@ function formatMtime(iso: string): string {
     minute: '2-digit',
     hour12: false,
   })
-}
-
-async function copyTextWithFallback(text: string): Promise<boolean> {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text)
-      return true
-    } catch {
-      // 非 HTTPS 局域网走 textarea 兜底
-    }
-  }
-  const textarea = document.createElement('textarea')
-  textarea.value = text
-  textarea.setAttribute('readonly', '')
-  textarea.style.position = 'fixed'
-  textarea.style.opacity = '0'
-  document.body.appendChild(textarea)
-  textarea.select()
-  try {
-    return document.execCommand('copy')
-  } catch {
-    return false
-  } finally {
-    textarea.remove()
-  }
 }
 
 function renderHighlightedPiece(text: string, highlight: FrontmatterHighlight | null) {
@@ -356,6 +340,7 @@ export function NoteView({
   onScroll,
   leftExpanded,
   rightExpanded,
+  shareEnabled = false,
   onToggleLeft,
   onToggleRight,
   onToggleGraph,
@@ -365,6 +350,101 @@ export function NoteView({
   onOpenTag,
 }: NoteViewProps) {
   const copyTimersRef = useRef(new WeakMap<HTMLButtonElement, ReturnType<typeof setTimeout>>())
+  const shareUrlRef = useRef<{ path: string; url: string } | null>(null)
+  const shareTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const shareClickSeqRef = useRef(0)
+  const shareClickAbortRef = useRef<AbortController | null>(null)
+  const currentNotePathRef = useRef<string | null>(note?.path ?? null)
+  currentNotePathRef.current = note?.path ?? null
+  const [shareState, setShareState] = useState<'idle' | 'copied' | 'error'>('idle')
+
+  useEffect(() => {
+    setShareState('idle')
+    shareClickSeqRef.current += 1
+    shareClickAbortRef.current?.abort()
+    shareClickAbortRef.current = null
+    if (shareTimerRef.current) {
+      clearTimeout(shareTimerRef.current)
+      shareTimerRef.current = null
+    }
+    if (!shareEnabled || viewMode !== 'note' || !note?.path) {
+      shareUrlRef.current = null
+      return
+    }
+    const targetPath = note.path
+    shareUrlRef.current = null
+    const ac = new AbortController()
+    // 预取分享链接，保证点击复制图标时同步调用剪贴板 API（兼容 iOS Safari 用户手势限制）
+    fetchShareLink(targetPath, ac.signal)
+      .then((res) => {
+        if (!ac.signal.aborted && currentNotePathRef.current === targetPath) {
+          shareUrlRef.current = { path: targetPath, url: `${window.location.origin}${res.urlPath}` }
+        }
+      })
+      .catch(() => {
+        // 点击时会再次兜底请求并提示失败
+      })
+    return () => {
+      ac.abort()
+      shareClickSeqRef.current += 1
+      shareClickAbortRef.current?.abort()
+      shareClickAbortRef.current = null
+    }
+  }, [shareEnabled, viewMode, note?.path])
+
+  useEffect(
+    () => () => {
+      shareClickAbortRef.current?.abort()
+      if (shareTimerRef.current) clearTimeout(shareTimerRef.current)
+    },
+    [],
+  )
+
+  const handleCopyShareLink = useCallback(async () => {
+    if (!note?.path) return
+    const targetPath = note.path
+    const clickSeq = ++shareClickSeqRef.current
+    shareClickAbortRef.current?.abort()
+    shareClickAbortRef.current = null
+    let url = shareUrlRef.current?.path === targetPath ? shareUrlRef.current.url : ''
+    if (!url) {
+      const ac = new AbortController()
+      shareClickAbortRef.current = ac
+      try {
+        const res = await fetchShareLink(targetPath, ac.signal)
+        if (
+          ac.signal.aborted ||
+          shareClickSeqRef.current !== clickSeq ||
+          currentNotePathRef.current !== targetPath
+        ) {
+          return
+        }
+        url = `${window.location.origin}${res.urlPath}`
+        shareUrlRef.current = { path: targetPath, url }
+      } catch {
+        if (
+          ac.signal.aborted ||
+          shareClickSeqRef.current !== clickSeq ||
+          currentNotePathRef.current !== targetPath
+        ) {
+          return
+        }
+        setShareState('error')
+        if (shareTimerRef.current) clearTimeout(shareTimerRef.current)
+        shareTimerRef.current = setTimeout(() => setShareState('idle'), 2000)
+        return
+      } finally {
+        if (shareClickAbortRef.current === ac) shareClickAbortRef.current = null
+      }
+    }
+    const ok = await copyTextWithFallback(url)
+    if (shareClickSeqRef.current !== clickSeq || currentNotePathRef.current !== targetPath) {
+      return
+    }
+    setShareState(ok ? 'copied' : 'error')
+    if (shareTimerRef.current) clearTimeout(shareTimerRef.current)
+    shareTimerRef.current = setTimeout(() => setShareState('idle'), 1800)
+  }, [note?.path])
 
   const recentNotes = useMemo(() => {
     if (viewMode !== 'home') return []
@@ -481,6 +561,60 @@ export function NoteView({
               {syncTime}
             </span>
           </div>
+          {shareEnabled && viewMode === 'note' && note ? (
+            <button
+              type="button"
+              id="btn-share"
+              className={`icon-btn${shareState === 'copied' ? ' is-copied' : shareState === 'error' ? ' is-error' : ''}`}
+              title={
+                shareState === 'copied'
+                  ? '已复制访客分享链接'
+                  : shareState === 'error'
+                    ? '复制分享链接失败，请重试'
+                    : '复制访客分享链接'
+              }
+              aria-label={
+                shareState === 'copied'
+                  ? '已复制访客分享链接'
+                  : shareState === 'error'
+                    ? '复制分享链接失败'
+                    : '复制访客分享链接'
+              }
+              onClick={() => void handleCopyShareLink()}
+            >
+              {shareState === 'copied' ? (
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M3.2 8.4l3 3 6.6-6.8" />
+                </svg>
+              ) : (
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M6.8 9.2l2.4-2.4" />
+                  <path d="M5.6 10.4L4.4 11.6a2.3 2.3 0 0 1-3.2-3.2L3.8 5.8a2.3 2.3 0 0 1 3.2 0" />
+                  <path d="M10.4 5.6l1.2-1.2a2.3 2.3 0 0 1 3.2 3.2l-2.6 2.6a2.3 2.3 0 0 1-3.2 0" />
+                </svg>
+              )}
+            </button>
+          ) : null}
           <button
             type="button"
             id="btn-graph"
