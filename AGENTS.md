@@ -135,7 +135,7 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 
 `AUTH_TOKEN` 存在时，所有 `/mcp` 和 `/mcp/` 请求必须带 `Authorization: Bearer <token>`（auth-scheme 大小写不敏感，按 RFC 7235），比较用 `timingSafeEqual`（定长比较，不泄漏前缀）。`/healthz` 始终免鉴权，供容器 HEALTHCHECK 用。
 
-`PUT /mcp/upload/<ticket>` 通过由 `assets_upload_url`（受 `AUTH_TOKEN` 保护）签发的 256-bit 短时一次性票据鉴权，**不要求** `Authorization: Bearer`（避免把主 token 暴露到 `curl` 命令或 shell 历史）。外层反代需放行 `/mcp/upload/*` 的 `PUT` 请求透传到容器；若网关要求额外自定义放行头且未豁免该路径，客户端在 `curl -T` 上传时需透传 MCP 配置中除 `Authorization` 外的自定义请求头。服务端对早退拒绝统一返回 `Connection: close` 并销毁请求流，且 `PUT` 全程异步流式落盘 + 限制并发在途数（`MAX_IN_FLIGHT_UPLOADS`）。
+`PUT /mcp/upload/<ticket>` 通过由 `assets_upload_url`（受 `AUTH_TOKEN` 保护）签发的 256-bit 短时一次性票据鉴权，**不要求** `Authorization: Bearer`（避免把主 token 暴露到 `curl` 命令或 shell 历史）。外层反代需放行 `/mcp/upload/*` 的 `PUT` 请求透传到容器。服务端对早退拒绝统一返回 `Connection: close` 并销毁请求流，且 `PUT` 全程异步流式落盘 + 限制并发在途数（`MAX_IN_FLIGHT_UPLOADS`）。
 
 Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/api/note`、`/api/share-link`、`/api/search`、`/api/tags`、`/api/asset`、`/api/backlinks`、`/api/graph`、`/api/events`）**只提供只读查询、不暴露任何写入/快照/回收站能力**，暂不做独立鉴权，由外层反向代理网关负责访问控制。未知路径继续严格返回 `404`（不做 SPA fallback，笔记导航走 `/?note=...` 查询参数，全局图谱走 `/?view=graph`）。`/api/asset` 只按图片扩展名白名单放行（超 32MB 拒绝、SVG 带 CSP 沙箱、`name=` 搜索跳过保留目录与符号链接），白名单外的一律 404。
 

@@ -505,7 +505,6 @@ const TOOLS: readonly ToolEntry[] = [
     description:
       `签发一个或多个短时一次性 HTTP PUT 上传地址（默认 ${DEFAULT_UPLOAD_TICKET_TTL_SECONDS} 秒有效，单文件上限 ${Math.round(MAX_ASSET_BYTES / 1024 / 1024)} MiB），` +
       '适合通过 curl -T 直接上传大图或批量图片，文件内容不经过模型上下文，且无需传 Authorization（Bearer token）。' +
-      '若 MCP 客户端配置中还带有额外的网关/反代放行请求头（如自定义 header），执行 curl -T 上传时需一并透传（除非网关已对 /mcp/upload/* 的 PUT 放行）。' +
       '服务端仅保留传入路径的目录与扩展名，文件名自动替换为 16 位随机小写 hex（批内允许重复输入同名 path，各自生成不同随机文件名）；票据绑定精确目标路径、写入成功后即失效（失败可在有效期内重试）。',
     inputSchema: {
       files: z
