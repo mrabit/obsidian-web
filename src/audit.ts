@@ -1,5 +1,5 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { extname, join } from 'node:path'
 
 /** 审计日志默认保留天数（按北京时间自然日文件名判定） */
 export const DEFAULT_AUDIT_RETENTION_DAYS = 30
@@ -366,6 +366,36 @@ export function summarizeToolArgs(
         path: strOf(args.path),
         action: strOf(args.action, MAX_SHORT_TOKEN_LEN),
       })
+    case 'assets_write': {
+      const path = strOf(args.path)
+      return cleanObject({
+        path,
+        ext:
+          typeof args.path === 'string' ? strOf(extname(args.path).toLowerCase(), 16) : undefined,
+        base64Len: strLenOf(args.dataBase64),
+      })
+    }
+    case 'assets_upload_url': {
+      const files = Array.isArray(args.files) ? args.files : []
+      const paths = files
+        .slice(0, 10)
+        .map((item) =>
+          item && typeof item === 'object' && !Array.isArray(item)
+            ? strOf((item as Record<string, unknown>).path)
+            : undefined,
+        )
+        .filter((p): p is string => p !== undefined)
+      return cleanObject({
+        count: files.length > 0 ? files.length : undefined,
+        paths: paths.length > 0 ? paths : undefined,
+        ttlSeconds: numOf(args.ttlSeconds),
+      })
+    }
+    case 'assets_upload_put':
+      return cleanObject({
+        path: strOf(args.path),
+        sizeBytes: numOf(args.sizeBytes),
+      })
     default: {
       // 未知工具走严格白名单兜底：只记录参数名（限条数与单键长度），不透出参数值
       const keys = boundedKeys(Object.keys(args))
@@ -463,6 +493,19 @@ export function summarizeToolResult(
         restored: boolOf(r.restored),
         truncated: boolOf(r.truncated),
         totalChars: numOf(r.totalChars),
+      })
+    case 'assets_write':
+    case 'assets_upload_put':
+      return cleanObject({
+        path: strOf(r.path),
+        size: numOf(r.size),
+        overwritten: boolOf(r.overwritten),
+      })
+    case 'assets_upload_url':
+      return cleanObject({
+        count: Array.isArray(r.uploads) ? r.uploads.length : undefined,
+        ttlSeconds: numOf(r.ttlSeconds),
+        expiresAt: strOf(r.expiresAt, MAX_SHORT_TOKEN_LEN),
       })
     default:
       return undefined

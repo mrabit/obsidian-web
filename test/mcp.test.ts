@@ -33,6 +33,8 @@ test('工具清单不含按标题整节替换这类原语', async () => {
     const { tools } = await client.listTools()
     const names = tools.map((t) => t.name).sort()
     assert.deepEqual(names, [
+      'assets_upload_url',
+      'assets_write',
       'notes_append',
       'notes_archive',
       'notes_backlinks',
@@ -55,6 +57,12 @@ test('工具清单不含按标题整节替换这类原语', async () => {
     const archiveTool = tools.find((t) => t.name === 'notes_archive')
     assert.equal(archiveTool?.annotations?.destructiveHint, true)
     assert.equal(archiveTool?.annotations?.readOnlyHint, false)
+    const assetsWriteTool = tools.find((t) => t.name === 'assets_write')
+    assert.equal(assetsWriteTool?.annotations?.destructiveHint, true)
+    assert.equal(assetsWriteTool?.annotations?.readOnlyHint, false)
+    const assetsUploadTool = tools.find((t) => t.name === 'assets_upload_url')
+    assert.notEqual(assetsUploadTool?.annotations?.destructiveHint, true)
+    assert.equal(assetsUploadTool?.annotations?.readOnlyHint, false)
     await server.close()
   } finally {
     sb.cleanup()
@@ -710,6 +718,22 @@ test('notes_archive 与查询工具 includeArchived / onlyArchived 完整闭环'
     assert.equal(restored.to, '技术/旧笔记.md')
     assert.equal(existsSync(join(sb.vault, '技术/旧笔记.md')), true)
 
+    await server.close()
+  } finally {
+    sb.cleanup()
+  }
+})
+
+test('assets_upload_url 在非 HTTP 传输模式下明确报错并提示替代方案', async () => {
+  const sb = makeSandbox()
+  try {
+    const { client, server } = await connect({ root: sb.vault, snapshots: sb.snapshots })
+    const res = await client.callTool({
+      name: 'assets_upload_url',
+      arguments: { files: [{ path: '附件/test.png' }] },
+    })
+    assert.equal(res.isError, true)
+    assert.match(text(res), /assets_write/)
     await server.close()
   } finally {
     sb.cleanup()

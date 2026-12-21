@@ -80,6 +80,40 @@ test('summarizeToolArgs 与 summarizeToolResult 严格白名单脱敏，绝不�
   })
   assert.equal(JSON.stringify(fmArgs).includes(secretVal), false)
 
+  const fakeBase64 = 'FAKE_BASE64_PAYLOAD_SECRET'
+  const assetWriteArgs = summarizeToolArgs('assets_write', {
+    path: '附件/shot.png',
+    dataBase64: fakeBase64,
+  })
+  assert.deepEqual(assetWriteArgs, {
+    path: '附件/shot.png',
+    ext: '.png',
+    base64Len: fakeBase64.length,
+  })
+  assert.equal(JSON.stringify(assetWriteArgs).includes(fakeBase64), false)
+
+  const fakeTicket = 'deadbeef'.repeat(8)
+  const uploadUrlArgs = summarizeToolArgs('assets_upload_url', {
+    files: [{ path: '附件/a.png' }, { path: '附件/b.jpg' }],
+    ttlSeconds: 300,
+  })
+  assert.deepEqual(uploadUrlArgs, {
+    count: 2,
+    paths: ['附件/a.png', '附件/b.jpg'],
+    ttlSeconds: 300,
+  })
+  const uploadUrlResult = summarizeToolResult('assets_upload_url', {
+    uploads: [{ uploadPath: `/mcp/upload/${fakeTicket}`, path: '附件/a.png' }],
+    ttlSeconds: 300,
+    expiresAt: '2026-12-21T02:00:00.000Z',
+  })
+  assert.deepEqual(uploadUrlResult, {
+    count: 1,
+    ttlSeconds: 300,
+    expiresAt: '2026-12-21T02:00:00.000Z',
+  })
+  assert.equal(JSON.stringify(uploadUrlResult).includes(fakeTicket), false)
+
   // 未知工具只记录参数键名，绝不透出参数值
   const unknownArgs = summarizeToolArgs('notes_future_unknown', {
     path: 'a.md',

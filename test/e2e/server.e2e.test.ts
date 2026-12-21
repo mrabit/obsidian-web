@@ -150,7 +150,7 @@ test('E2E: dist/index.js 完整工作流（鉴权、建读改搜、快照还原�
     }
     assert.equal(health.status, 'ok')
     assert.equal(health.version, PKG_VERSION)
-    assert.equal(health.tools, 18)
+    assert.equal(health.tools, 20)
 
     // 2. 无 token 访问 /mcp 被 401 拒绝
     const unauth = await fetch(`${proc.baseUrl}/mcp`, {
@@ -734,6 +734,79 @@ test('E2E：SHARE_SECRET 启用单前缀 /share/ 访客分享页与静态资源�
     assert.equal(noteBody.title, 'public-demo')
     assert.ok(!String(noteBody.content).includes('hidden-meta'))
     assert.ok(String(noteBody.content).includes('# 公开示例'))
+  } finally {
+    await proc?.stop()
+    sb.cleanup()
+  }
+})
+
+test('E2E: dist/index.js 支持 assets_write 与 assets_upload_url 批量 PUT 上传并在 /api/asset 立即读取', async () => {
+  const sb = makeSandbox()
+  const token = 'e2e-asset-token'
+  const png = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+    'hex',
+  )
+  const jpg = Buffer.from('ffd8ffe000104a46494600010100000100010000ffd9', 'hex')
+  let proc: RunningProcess | undefined
+
+  try {
+    proc = await startDistServer({
+      VAULT_PATH: sb.vault,
+      SNAPSHOT_DIR: sb.snapshots,
+      HOST: '127.0.0.1',
+      PORT: '0',
+      AUTH_TOKEN: token,
+    })
+
+    const client = new Client({ name: 'e2e-asset-client', version: '0.0.0' })
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`${proc.baseUrl}/mcp/`), {
+        requestInit: { headers: { Authorization: `Bearer ${token}` } },
+      }),
+    )
+    try {
+      const small = parseToolJson(
+        await client.callTool({
+          name: 'assets_write',
+          arguments: { path: '附件/inline.png', dataBase64: png.toString('base64') },
+        }),
+      )
+      assert.match(small.fileName as string, /^[a-f0-9]{16}\.png$/)
+      assert.equal(small.embed, `![[${small.fileName as string}]]`)
+
+      const batch = parseToolJson(
+        await client.callTool({
+          name: 'assets_upload_url',
+          arguments: {
+            files: [{ path: '附件/shot-1.png' }, { path: '附件/shot-2.jpg' }],
+          },
+        }),
+      )
+      const uploads = batch.uploads as Array<{ url: string; path: string; fileName: string }>
+      assert.equal(uploads.length, 2)
+      assert.ok(uploads[0].url.startsWith(`${proc.baseUrl}/mcp/upload/`))
+      assert.match(uploads[0].fileName, /^[a-f0-9]{16}\.png$/)
+      assert.match(uploads[1].fileName, /^[a-f0-9]{16}\.jpg$/)
+
+      const put1 = await fetch(uploads[0].url, { method: 'PUT', body: png })
+      assert.equal(put1.status, 200)
+      const put2 = await fetch(uploads[1].url, { method: 'PUT', body: jpg })
+      assert.equal(put2.status, 200)
+
+      const get1 = await fetch(
+        `${proc.baseUrl}/api/asset?name=${encodeURIComponent(uploads[0].fileName)}`,
+      )
+      assert.equal(get1.status, 200)
+      assert.deepEqual(Buffer.from(await get1.arrayBuffer()), png)
+      const get2 = await fetch(
+        `${proc.baseUrl}/api/asset?name=${encodeURIComponent(uploads[1].fileName)}`,
+      )
+      assert.equal(get2.status, 200)
+      assert.deepEqual(Buffer.from(await get2.arrayBuffer()), jpg)
+    } finally {
+      await client.close()
+    }
   } finally {
     await proc?.stop()
     sb.cleanup()

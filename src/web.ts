@@ -11,6 +11,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { basename, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isArchivedPath } from './archive-paths.ts'
+import { ASSET_CONTENT_TYPES, MAX_ASSET_BYTES } from './assets.ts'
 import { findBacklinks } from './backlinks.ts'
 import type { VaultChangeHub } from './events.ts'
 import { buildVaultGraphSerialized } from './graph.ts'
@@ -213,22 +214,6 @@ function formatSseMessage(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 }
 
-/** 附件按图片类扩展名白名单放行：预览器只嵌入图片，其他文件类型一律按不存在处理 */
-const ASSET_CONTENT_TYPES: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.bmp': 'image/bmp',
-  '.avif': 'image/avif',
-  '.ico': 'image/x-icon',
-  '.svg': 'image/svg+xml',
-}
-
-/** 单个附件大小上限：防止把超大文件整体读进内存 */
-const MAX_ASSET_BYTES = 32 * 1024 * 1024
-
 /** 按 vault 缓存 `文件名(小写) -> 相对路径`（LRU），避免多图笔记每次 304 协商都重复同步扫全库 */
 const ASSET_NAME_CACHE_LIMIT = 2000
 const assetNameCache = new Map<string, Map<string, string>>()
@@ -259,6 +244,14 @@ function assetNameCacheOf(root: string, archiveDir: string): Map<string, string>
 export function resetAssetNameCache(): void {
   assetNameCache.clear()
   assetEtagCache.clear()
+}
+
+/** 写入或替换附件后失效对应文件名的查找缓存，防止活跃目录新增同名图时仍命中旧缓存 */
+export function invalidateAssetNameCache(root: string, archiveDir: string, fileName: string): void {
+  const key = `${root}\0${archiveDir.toLowerCase()}`
+  const cache = assetNameCache.get(key)
+  if (!cache) return
+  cache.delete(fileName.trim().toLowerCase())
 }
 
 function getCachedAssetEtag(abs: string, st: Stats): string | null {

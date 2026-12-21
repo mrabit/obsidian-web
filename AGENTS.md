@@ -45,9 +45,10 @@ src/archive.ts  归档/取消归档纯移动操作（`archiveNote` / `unarchiveN
 src/trash.ts    回收站列举与还原（还原触发 onChange）
 src/events.ts   进程内 Vault 变更广播中心（VaultChangeHub）：MCP 即时推送 + 有 SSE 连接时按需轮询兜底 + 25s ping 心跳
 src/share.ts    访客单篇分享令牌（HMAC-SHA256 截断 32 位 hex）与正文引用图片白名单提取
+src/assets.ts   图片附件写入与上传票据：共享扩展名白名单（`ASSET_CONTENT_TYPES`）、严格 base64 解码、随机 16 位 hex 文件名分配、原子落盘（拒 `.md`/拒软链/默认拒覆盖）与短时一次性 `UploadTicketStore`
 src/web.ts      纯只读 Web 静态服务、/api/notes（含 archivedCount/archiveDir/shareEnabled）、/api/note（If-None-Match 304 + archived）、/api/share-link、/api/search、/api/tags、/api/asset（附件白名单 + etag）、/api/backlinks、/api/graph（双视图 If-None-Match 304）、/api/events（SSE），以及独立单前缀 /share/* 访客只读路由，各查询路由均支持 `includeArchived=1`
-src/mcp.ts      MCP 工具注册（18 个工具）与工具调用审计记录
-src/http.ts     无状态 Streamable HTTP（POST /mcp + GET /healthz + 只读 Web/SSE），含 /mcp 异常与 SDK 拦截兜底审计，包装 server.close() 防 SSE 挂起
+src/mcp.ts      MCP 工具注册（20 个工具）与工具调用审计记录
+src/http.ts     无状态 Streamable HTTP（POST /mcp + PUT /mcp/upload/<ticket> + GET /healthz + 只读 Web/SSE），含 /mcp 异常与 SDK 拦截兜底审计，包装 server.close() 防 SSE 挂起
 src/config.ts   环境变量解析与启动守卫（pathsOverlap / ARCHIVE_DIR / PORT / AUTH_TOKEN / SHARE_SECRET / AUDIT_RETENTION_DAYS）
 src/index.ts    服务入口
 web/            Web 预览器源码（Vite + React + TS + marked + highlight.js + DOMPurify），构建时打包进 dist/web/
@@ -102,7 +103,7 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 
 ## 工具清单
 
-`notes_list` / `notes_read` / `notes_map` / `notes_search` / `notes_tags` / `notes_backlinks` / `notes_replace` / `notes_replace_lines` / `notes_append` / `notes_write` / `notes_frontmatter_set` / `notes_move` / `notes_archive` / `notes_delete` / `notes_snapshots` / `notes_snapshots_prune` / `notes_restore` / `notes_trash`
+`notes_list` / `notes_read` / `notes_map` / `notes_search` / `notes_tags` / `notes_backlinks` / `notes_replace` / `notes_replace_lines` / `notes_append` / `notes_write` / `notes_frontmatter_set` / `notes_move` / `notes_archive` / `notes_delete` / `notes_snapshots` / `notes_snapshots_prune` / `notes_restore` / `notes_trash` / `assets_write` / `assets_upload_url`
 
 大文件先用 `notes_map` 只看标题大纲、总行数和行号（不回传全文），需要核对局部原文时用 `notes_read` 传 `startLine`/`endLine` 分段读取（返回的 `etag` 仍基于完整文件），再决定用 `notes_replace_lines` 或 `notes_replace`。
 
@@ -116,23 +117,25 @@ id 的时间戳（`20261126T084555`）就是创建时刻，**新旧判断以它�
 
 **唯一来源是 `package.json` 的 `version`**，`src/version.ts` 读它，MCP 握手和 `/healthz` 都从这里取。不要在代码里另写字面量——有测试会校验三者一致。
 
-改动后必须升版本（semver）：行为变更 minor，修 bug patch，破坏工具签名 major。改完跑 `npm test`：两个版本一致性测试（MCP 握手、`/healthz` 各一条，都对着 `package.json` 比），加上 `test/mcp.test.ts` 里写死 18 个工具名的清单测试，会挡住漏改。
+改动后必须升版本（semver）：行为变更 minor，修 bug patch，破坏工具签名 major。改完跑 `npm test`：两个版本一致性测试（MCP 握手、`/healthz` 各一条，都对着 `package.json` 比），加上 `test/mcp.test.ts` 里写死 20 个工具名的清单测试，会挡住漏改。
 
 ## 客户端确认
 
 每个工具带 `annotations`，由 `ToolEntry.kind` 派生，分三档：
 
-| kind          | 工具                                                                 | annotations             |
-| ------------- | -------------------------------------------------------------------- | ----------------------- |
-| `read`        | list / read / map / search / tags / backlinks / snapshots            | `readOnlyHint: true`    |
-| `write`       | replace / replace_lines / append / frontmatter_set / restore / trash | `readOnlyHint: false`   |
-| `destructive` | delete / move / archive / **write（整篇覆盖）** / snapshots_prune    | `destructiveHint: true` |
+| kind          | 工具                                                                                     | annotations             |
+| ------------- | ---------------------------------------------------------------------------------------- | ----------------------- |
+| `read`        | list / read / map / search / tags / backlinks / snapshots                                | `readOnlyHint: true`    |
+| `write`       | replace / replace_lines / append / frontmatter_set / restore / trash / assets_upload_url | `readOnlyHint: false`   |
+| `destructive` | delete / move / archive / **write（整篇覆盖）** / snapshots_prune / assets_write         | `destructiveHint: true` |
 
 **确认只能在客户端做**——MCP 协议里服务端没有「先问再执行」这个状态，要么执行要么拒绝。标注 `destructiveHint` 后由客户端（如 Claude Code）决定是否弹确认框，服务端不做拦截。所以真正的兜底仍是回收站 + 快照。
 
 ## 鉴权
 
 `AUTH_TOKEN` 存在时，所有 `/mcp` 和 `/mcp/` 请求必须带 `Authorization: Bearer <token>`（auth-scheme 大小写不敏感，按 RFC 7235），比较用 `timingSafeEqual`（定长比较，不泄漏前缀）。`/healthz` 始终免鉴权，供容器 HEALTHCHECK 用。
+
+`PUT /mcp/upload/<ticket>` 通过由 `assets_upload_url`（受 `AUTH_TOKEN` 保护）签发的 256-bit 短时一次性票据鉴权，**不要求** `Authorization: Bearer`（避免把主 token 暴露到 `curl` 命令或 shell 历史）。外层反代需放行 `/mcp/upload/*` 的 `PUT` 请求透传到容器；若网关要求额外自定义放行头且未豁免该路径，客户端在 `curl -T` 上传时需透传 MCP 配置中除 `Authorization` 外的自定义请求头。服务端对早退拒绝统一返回 `Connection: close` 并销毁请求流，且 `PUT` 全程异步流式落盘 + 限制并发在途数（`MAX_IN_FLIGHT_UPLOADS`）。
 
 Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/api/note`、`/api/share-link`、`/api/search`、`/api/tags`、`/api/asset`、`/api/backlinks`、`/api/graph`、`/api/events`）**只提供只读查询、不暴露任何写入/快照/回收站能力**，暂不做独立鉴权，由外层反向代理网关负责访问控制。未知路径继续严格返回 `404`（不做 SPA fallback，笔记导航走 `/?note=...` 查询参数，全局图谱走 `/?view=graph`）。`/api/asset` 只按图片扩展名白名单放行（超 32MB 拒绝、SVG 带 CSP 沙箱、`name=` 搜索跳过保留目录与符号链接），白名单外的一律 404。
 
@@ -155,8 +158,8 @@ Web 只读预览路由（`/`、`/index.html`、`/assets/*`、`/api/notes`、`/ap
 ```json
 {
   "status": "ok",
-  "version": "1.8.0",
-  "tools": 18,
+  "version": "1.9.0",
+  "tools": 20,
   "uptimeSeconds": 120
 }
 ```

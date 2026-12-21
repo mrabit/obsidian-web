@@ -1,8 +1,14 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
-import { createServer as createHttpServer, type IncomingMessage, type Server } from 'node:http'
+import {
+  createServer as createHttpServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { join } from 'node:path'
+import { basename, extname, join } from 'node:path'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { AssetError, UPLOAD_ROUTE_PREFIX, UploadTicketStore, writeAssetStream } from './assets.ts'
 import {
   AUDIT_SUBDIR,
   AuditLogger,
@@ -14,8 +20,8 @@ import {
 import { VaultChangeHub } from './events.ts'
 import { TOOL_COUNT, createServer, toolKindOf } from './mcp.ts'
 import { VERSION, uptimeSeconds } from './version.ts'
-import type { VaultCtx } from './vault.ts'
-import { handleWebRequest } from './web.ts'
+import { archiveDirOf, type VaultCtx } from './vault.ts'
+import { handleWebRequest, invalidateAssetNameCache } from './web.ts'
 
 /** 默认单次 POST 请求体上限（10 MiB），防止超大包耗尽内存 */
 export const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
@@ -189,7 +195,7 @@ function tokenMatches(given: string, expected: string): boolean {
   return timingSafeEqual(a, b)
 }
 
-async function readBody(req: IncomingMessage, maxBytes: number): Promise<string> {
+async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
   const declared = Number(req.headers['content-length'])
   if (Number.isFinite(declared) && declared > maxBytes) {
     throw new PayloadTooLargeError(maxBytes)
@@ -205,7 +211,64 @@ async function readBody(req: IncomingMessage, maxBytes: number): Promise<string>
     }
     chunks.push(buf)
   }
-  return Buffer.concat(chunks, total).toString('utf8')
+  return Buffer.concat(chunks, total)
+}
+
+async function readBody(req: IncomingMessage, maxBytes: number): Promise<string> {
+  return (await readRawBody(req, maxBytes)).toString('utf8')
+}
+
+const REDACTED_UPLOAD_PATH = `${UPLOAD_ROUTE_PREFIX}<redacted>`
+
+function parseHostCandidate(proto: 'http' | 'https', raw: string | undefined): string | undefined {
+  const candidate = raw?.trim()
+  if (!candidate) return undefined
+  try {
+    const parsed = new URL(`${proto}://${candidate}`)
+    if (
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash ||
+      parsed.pathname !== '/'
+    ) {
+      return undefined
+    }
+    return parsed.origin
+  } catch {
+    return undefined
+  }
+}
+
+function resolveUploadBaseUrl(req: IncomingMessage): string | undefined {
+  const rawProto = firstHeader(req, 'x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
+  const proto = rawProto === 'https' || rawProto === 'http' ? rawProto : 'http'
+  const fwdHost = firstHeader(req, 'x-forwarded-host')?.split(',')[0]
+  return parseHostCandidate(proto, fwdHost) ?? parseHostCandidate(proto, firstHeader(req, 'host'))
+}
+
+/** 早退拒绝上传请求时显式关闭连接并销毁未读请求流，防 curl -T / 反代遇到 Broken pipe 或 502 */
+function sendUploadErrorAndClose(
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  contentType: string,
+  body: string,
+): void {
+  req.on('error', () => {})
+  if (!res.headersSent && !res.destroyed) {
+    const headers: Record<string, string> = {
+      'content-type': contentType,
+      connection: 'close',
+    }
+    if (status === 405) headers.allow = 'PUT'
+    res.writeHead(status, headers)
+    res.end(body, () => {
+      if (!req.destroyed) req.destroy()
+    })
+  } else if (!req.destroyed) {
+    req.destroy()
+  }
 }
 
 /**
@@ -229,11 +292,18 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
     heartbeatIntervalMs: opts.heartbeatIntervalMs,
     maxClients: opts.maxSseClients,
   })
+  const uploadTickets = new UploadTicketStore()
   const vaultCtx: VaultCtx = {
     root: opts.root,
     snapshots: opts.snapshots,
     ...(opts.archiveDir !== undefined ? { archiveDir: opts.archiveDir } : {}),
     onChange: (ev) => {
+      const archiveDir = archiveDirOf(vaultCtx)
+      for (const rel of ev.paths) {
+        if (extname(rel).toLowerCase() !== '.md') {
+          invalidateAssetNameCache(opts.root, archiveDir, basename(rel))
+        }
+      }
       hub.notify(ev)
       opts.onChange?.(ev)
     },
@@ -243,6 +313,7 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
     void (async () => {
       let mcpAuditPath: string | undefined
       let mcpAuditClient: AuditClientInfo | undefined
+      let isJsonRpcRoute = false
       try {
         // 请求行可能是 `//` 这类非法 target，new URL 会抛错；不能让它变成 unhandledRejection
         let url: URL
@@ -278,6 +349,140 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
           return
         }
 
+        // 一次性附件上传端点（挂在 /mcp/ 前缀下，复用反代透传并保持 /api/* 纯只读）
+        if (pathname.startsWith(UPLOAD_ROUTE_PREFIX)) {
+          const client = extractClientContext(req)
+          mcpAuditPath = REDACTED_UPLOAD_PATH
+          mcpAuditClient = client
+
+          if (req.method !== 'PUT') {
+            audit?.logHttpError({
+              event: 'method_not_allowed',
+              status: 405,
+              httpPath: REDACTED_UPLOAD_PATH,
+              method: req.method,
+              client,
+              error: 'method not allowed',
+            })
+            sendUploadErrorAndClose(req, res, 405, 'text/plain', 'method not allowed')
+            return
+          }
+
+          const ticket = pathname.slice(UPLOAD_ROUTE_PREFIX.length)
+          let claimed
+          try {
+            claimed = uploadTickets.claim(ticket)
+          } catch (err) {
+            const status = err instanceof AssetError ? err.status : 400
+            const message = err instanceof Error ? err.message : String(err)
+            audit?.logHttpError({
+              event: status === 400 ? 'bad_request' : 'http_error',
+              status,
+              httpPath: REDACTED_UPLOAD_PATH,
+              method: req.method,
+              client,
+              error: message,
+            })
+            sendUploadErrorAndClose(
+              req,
+              res,
+              status,
+              'application/json; charset=utf-8',
+              JSON.stringify({ error: message }),
+            )
+            return
+          }
+
+          const uploadStart = performance.now()
+          let uploadCompleted = false
+          try {
+            const declared = Number(req.headers['content-length'])
+            if (Number.isFinite(declared) && declared > claimed.maxBytes) {
+              const msg = `附件超过上限（${claimed.maxBytes} 字节）`
+              audit?.logHttpError({
+                event: 'payload_too_large',
+                status: 413,
+                httpPath: REDACTED_UPLOAD_PATH,
+                method: req.method,
+                detail: buildHttpErrorDetail(req, { includeContentType: true }),
+                client,
+                error: msg,
+              })
+              sendUploadErrorAndClose(
+                req,
+                res,
+                413,
+                'application/json; charset=utf-8',
+                JSON.stringify({ error: msg }),
+              )
+              return
+            }
+
+            const result = await writeAssetStream(vaultCtx, claimed.path, req, {
+              overwrite: claimed.overwrite,
+              maxBytes: claimed.maxBytes,
+            })
+            uploadTickets.complete(ticket)
+            uploadCompleted = true
+            audit?.logToolCall({
+              tool: 'assets_upload_put',
+              kind: 'write',
+              args: {
+                path: claimed.path,
+                sizeBytes: result.size,
+              },
+              result,
+              ok: true,
+              durationMs: performance.now() - uploadStart,
+              client,
+            })
+            res.writeHead(200, {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            })
+            res.end(JSON.stringify(result))
+          } catch (err) {
+            const isKnown = err instanceof AssetError
+            const status = isKnown ? err.status : 500
+            const rawMessage = err instanceof Error ? err.message : String(err)
+            if (isKnown && status === 413) {
+              audit?.logHttpError({
+                event: 'payload_too_large',
+                status: 413,
+                httpPath: REDACTED_UPLOAD_PATH,
+                method: req.method,
+                detail: buildHttpErrorDetail(req, { includeContentType: true }),
+                client,
+                error: rawMessage,
+              })
+            } else {
+              if (!isKnown) {
+                console.error('[obsidian-web] asset upload error:', err)
+              }
+              audit?.logToolCall({
+                tool: 'assets_upload_put',
+                kind: 'write',
+                args: { path: claimed.path },
+                ok: false,
+                error: isKnown ? rawMessage : 'Internal server error',
+                durationMs: performance.now() - uploadStart,
+                client,
+              })
+            }
+            const publicMessage = isKnown ? rawMessage : 'Internal server error'
+            sendUploadErrorAndClose(
+              req,
+              res,
+              status,
+              'application/json; charset=utf-8',
+              JSON.stringify({ error: publicMessage }),
+            )
+          } finally {
+            if (!uploadCompleted) uploadTickets.release(ticket)
+          }
+          return
+        }
+
         // 客户端配置里常写 /mcp/；尾斜杠不能变成 404（旧代理实现不区分，升级后曾因此断连）
         if (pathname !== '/mcp' && pathname !== '/mcp/') {
           const handled = await handleWebRequest(req, res, url, {
@@ -292,6 +497,8 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
           }
           return
         }
+
+        isJsonRpcRoute = true
 
         const client = extractClientContext(req)
         mcpAuditPath = pathname
@@ -413,6 +620,8 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
         const mcp = createServer(vaultCtx, {
           audit,
           client,
+          uploadTickets,
+          uploadBaseUrl: resolveUploadBaseUrl(req),
           onToolEntered: (toolName, requestId) => {
             const idx = pendingCalls.findIndex(
               (c) => c.requestId === requestId && c.name === toolName,
@@ -495,7 +704,7 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
           res.writeHead(500, { 'content-type': 'application/json' })
           if (req.method === 'HEAD') {
             res.end()
-          } else if (mcpAuditPath !== undefined) {
+          } else if (isJsonRpcRoute) {
             res.end(
               JSON.stringify({
                 jsonrpc: '2.0',
@@ -515,6 +724,7 @@ export async function startHttpServer(opts: HttpOptions): Promise<Server> {
   const origClose = server.close.bind(server)
   server.close = ((cb?: (err?: Error) => void) => {
     const result = origClose(cb)
+    uploadTickets.clear()
     hub.close()
     server.closeIdleConnections()
     return result

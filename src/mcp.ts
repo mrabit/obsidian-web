@@ -1,6 +1,21 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 import { archiveNote, unarchiveNote } from './archive.ts'
+import {
+  ASSET_CONTENT_TYPES,
+  AssetError,
+  DEFAULT_UPLOAD_TICKET_TTL_SECONDS,
+  MAX_ASSET_BYTES,
+  MAX_BASE64_ASSET_BYTES,
+  MAX_UPLOAD_BATCH_SIZE,
+  MAX_UPLOAD_TICKET_TTL_SECONDS,
+  MIN_UPLOAD_TICKET_TTL_SECONDS,
+  UPLOAD_ROUTE_PREFIX,
+  type UploadTicketStore,
+  allocateRandomAssetTarget,
+  decodeBase64Strict,
+  writeAssetBytes,
+} from './assets.ts'
 import type { AuditClientInfo, AuditLogger } from './audit.ts'
 import { findBacklinks } from './backlinks.ts'
 import {
@@ -29,6 +44,13 @@ import { normalizeTagQuery } from './tag-syntax.ts'
 import { VERSION } from './version.ts'
 
 const PathArg = z.string().min(1).describe('vault 内相对路径，如 技术/运维/3x-ui 代理配置盘点.md')
+
+const AssetPathArg = z
+  .string()
+  .min(1)
+  .describe(
+    `vault 内附件相对路径（仅取目录与扩展名，文件名会被替换为 16 位随机 hex，如 附件/截图.png -> 附件/<hash>.png）；仅允许图片扩展名: ${Object.keys(ASSET_CONTENT_TYPES).join(', ')}`,
+  )
 
 const FrontmatterValueArg = z
   .union([
@@ -64,6 +86,12 @@ function fail(err: unknown): { content: Array<{ type: 'text'; text: string }>; i
  */
 type ToolKind = 'read' | 'write' | 'destructive'
 
+/** 运行期依赖（如 HTTP 层共享的上传票据仓库），与纯 VaultCtx 分离 */
+interface ToolRuntime {
+  uploadTickets?: UploadTicketStore
+  uploadBaseUrl?: string
+}
+
 /** 注册循环用的统一视图；run 拿到的是请求级 ctx 与 schema 校验后的参数 */
 interface ToolEntry {
   name: string
@@ -71,7 +99,7 @@ interface ToolEntry {
   description: string
   kind: ToolKind
   inputSchema: Record<string, z.ZodType>
-  run: (ctx: VaultCtx, args: Record<string, unknown>) => unknown
+  run: (ctx: VaultCtx, args: Record<string, unknown>, runtime: ToolRuntime) => unknown
 }
 
 /**
@@ -84,12 +112,15 @@ function tool<S extends Record<string, z.ZodType>>(def: {
   description: string
   kind: ToolKind
   inputSchema: S
-  run: (ctx: VaultCtx, args: z.infer<z.ZodObject<S>>) => unknown
+  run: (ctx: VaultCtx, args: z.infer<z.ZodObject<S>>, runtime: ToolRuntime) => unknown
 }): ToolEntry {
-  return { ...def, run: def.run as (ctx: VaultCtx, args: Record<string, unknown>) => unknown }
+  return {
+    ...def,
+    run: def.run as (ctx: VaultCtx, args: Record<string, unknown>, runtime: ToolRuntime) => unknown,
+  }
 }
 
-/** 模块级静态工具清单：注册循环、/healthz 的工具数均复用于此，避免每次 /mcp 请求重建 18 组 Zod Schema */
+/** 模块级静态工具清单：注册循环、/healthz 的工具数均复用于此，避免每次 /mcp 请求重建 20 组 Zod Schema */
 const TOOLS: readonly ToolEntry[] = [
   tool({
     name: 'notes_list',
@@ -446,6 +477,94 @@ const TOOLS: readonly ToolEntry[] = [
       return readTrash(ctx, args.path, { preview: args.action === 'preview' })
     },
   }),
+  tool({
+    name: 'assets_write',
+    kind: 'destructive',
+    title: '写入图片附件（base64）',
+    description:
+      `通过 base64 写入单张图片附件到 vault（解码后上限 ${Math.round(MAX_BASE64_ASSET_BYTES / 1024 / 1024)} MiB，适合小图或纯 MCP 客户端）。` +
+      '服务端仅保留传入路径的目录与扩展名，文件名自动替换为 16 位随机小写 hex 并返回最终 path/embed；严禁写入 .md 或非白名单扩展名。' +
+      '批量或大图建议改用 assets_upload_url 获取一次性 PUT 上传地址，避免把大体积 base64 塞进模型上下文。',
+    inputSchema: {
+      path: AssetPathArg,
+      dataBase64: z.string().min(1).describe('文件内容的标准 base64 编码字符串（可含换行）'),
+    },
+    run: (ctx, args) => {
+      const bytes = decodeBase64Strict(args.dataBase64, MAX_BASE64_ASSET_BYTES)
+      const target = allocateRandomAssetTarget(ctx.root, args.path)
+      return writeAssetBytes(ctx, target.rel, bytes, {
+        overwrite: false,
+        maxBytes: MAX_BASE64_ASSET_BYTES,
+      })
+    },
+  }),
+  tool({
+    name: 'assets_upload_url',
+    kind: 'write',
+    title: '获取附件上传地址',
+    description:
+      `签发一个或多个短时一次性 HTTP PUT 上传地址（默认 ${DEFAULT_UPLOAD_TICKET_TTL_SECONDS} 秒有效，单文件上限 ${Math.round(MAX_ASSET_BYTES / 1024 / 1024)} MiB），` +
+      '适合通过 curl -T 直接上传大图或批量图片，文件内容不经过模型上下文，且无需传 Authorization（Bearer token）。' +
+      '若 MCP 客户端配置中还带有额外的网关/反代放行请求头（如自定义 header），执行 curl -T 上传时需一并透传（除非网关已对 /mcp/upload/* 的 PUT 放行）。' +
+      '服务端仅保留传入路径的目录与扩展名，文件名自动替换为 16 位随机小写 hex（批内允许重复输入同名 path，各自生成不同随机文件名）；票据绑定精确目标路径、写入成功后即失效（失败可在有效期内重试）。',
+    inputSchema: {
+      files: z
+        .array(
+          z.object({
+            path: AssetPathArg,
+            maxBytes: z
+              .number()
+              .int()
+              .positive()
+              .max(MAX_ASSET_BYTES)
+              .optional()
+              .describe(`单文件最大字节数（默认且最大 ${MAX_ASSET_BYTES}）`),
+          }),
+        )
+        .min(1)
+        .max(MAX_UPLOAD_BATCH_SIZE)
+        .describe('待上传附件列表（支持批量一次申请）'),
+      ttlSeconds: z
+        .number()
+        .int()
+        .min(MIN_UPLOAD_TICKET_TTL_SECONDS)
+        .max(MAX_UPLOAD_TICKET_TTL_SECONDS)
+        .optional()
+        .describe(
+          `票据有效秒数（${MIN_UPLOAD_TICKET_TTL_SECONDS}-${MAX_UPLOAD_TICKET_TTL_SECONDS}，默认 ${DEFAULT_UPLOAD_TICKET_TTL_SECONDS}）`,
+        ),
+    },
+    run: (ctx, args, runtime) => {
+      if (!runtime.uploadTickets) {
+        throw new AssetError(
+          '当前传输模式不支持签发 HTTP 上传地址，请改用 assets_write 或通过 HTTP 服务调用',
+          400,
+        )
+      }
+      const issued = runtime.uploadTickets.issue(ctx.root, args.files, {
+        ttlSeconds: args.ttlSeconds,
+      })
+      const uploads = issued.tickets.map((t) => {
+        const uploadPath = `${UPLOAD_ROUTE_PREFIX}${t.ticket}`
+        return {
+          path: t.path,
+          fileName: t.fileName,
+          embed: t.embed,
+          method: 'PUT' as const,
+          uploadPath,
+          ...(runtime.uploadBaseUrl ? { url: `${runtime.uploadBaseUrl}${uploadPath}` } : {}),
+          contentType: t.contentType,
+          maxBytes: t.maxBytes,
+          overwrite: t.overwrite,
+        }
+      })
+      return {
+        uploads,
+        ttlSeconds: issued.ttlSeconds,
+        expiresAt: issued.expiresAt,
+      }
+    },
+  }),
 ]
 
 const TOOL_KINDS = new Map<string, ToolKind>(TOOLS.map((t) => [t.name, t.kind]))
@@ -459,6 +578,8 @@ export function toolKindOf(name: string): ToolKind | undefined {
 export interface CreateServerOptions {
   audit?: AuditLogger
   client?: AuditClientInfo
+  uploadTickets?: UploadTicketStore
+  uploadBaseUrl?: string
   /**
    * 内部回调：在工具 handler 入口处立即触发（位于 await tool.run 之前），
    * 按 JSON-RPC requestId 通知 HTTP 层该调用已进入正常执行路径，
@@ -510,7 +631,10 @@ export function createServer(ctx: VaultCtx, options?: CreateServerOptions): McpS
         const start = performance.now()
         const typedArgs = args as Record<string, unknown>
         try {
-          const result = await tool.run(ctx, typedArgs)
+          const result = await tool.run(ctx, typedArgs, {
+            uploadTickets: options?.uploadTickets,
+            uploadBaseUrl: options?.uploadBaseUrl,
+          })
           options?.audit?.logToolCall({
             tool: tool.name,
             kind: tool.kind,

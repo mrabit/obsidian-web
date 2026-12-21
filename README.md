@@ -1,6 +1,6 @@
 # obsidian-web
 
-![Version](https://img.shields.io/badge/version-1.8.0-6c5ce7)
+![Version](https://img.shields.io/badge/version-1.9.0-6c5ce7)
 ![License](https://img.shields.io/badge/license-MIT-2ea44f)
 ![Node](https://img.shields.io/badge/node-%3E%3D22.5-339933)
 ![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-0284c7)
@@ -83,15 +83,15 @@ curl http://127.0.0.1:3000/healthz
 }
 ```
 
-### 工具一览（18 个）
+### 工具一览（20 个）
 
 所有工具均声明 MCP `annotations`（`readOnlyHint` / `destructiveHint`），便于客户端按风险分级确认：
 
-| 级别                                    | 工具                                                                                                                                            |
-| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| **只读**（`readOnlyHint: true`）        | `notes_list`、`notes_read`、`notes_map`、`notes_search`、`notes_tags`、`notes_backlinks`、`notes_snapshots`（传 `snapshotId` 只读预览快照内容） |
-| **可回滚写入**（`readOnlyHint: false`） | `notes_replace`、`notes_replace_lines`、`notes_append`、`notes_frontmatter_set`、`notes_restore`、`notes_trash`                                 |
-| **破坏性**（`destructiveHint: true`）   | `notes_write`、`notes_move`、`notes_archive`、`notes_delete`、`notes_snapshots_prune`                                                           |
+| 级别                                    | 工具                                                                                                                                                                                         |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **只读**（`readOnlyHint: true`）        | `notes_list`、`notes_read`、`notes_map`、`notes_search`、`notes_tags`、`notes_backlinks`、`notes_snapshots`（传 `snapshotId` 只读预览快照内容）                                              |
+| **可回滚写入**（`readOnlyHint: false`） | `notes_replace`、`notes_replace_lines`、`notes_append`、`notes_frontmatter_set`、`notes_restore`、`notes_trash`、`assets_upload_url`（签发一次性上传地址；文件名随机 16 位 hex，不生成快照） |
+| **破坏性**（`destructiveHint: true`）   | `notes_write`、`notes_move`、`notes_archive`、`notes_delete`、`notes_snapshots_prune`、`assets_write`（base64 写入图片附件；文件名随机 16 位 hex，不覆盖已有文件）                           |
 
 ## 写入安全模型
 
@@ -127,25 +127,26 @@ curl http://127.0.0.1:3000/healthz
 <details>
 <summary><strong>HTTP 路由与只读 API</strong></summary>
 
-| 路径                            | 方法   | 说明                                                                                                                |
-| ------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------- |
-| `/`、`/index.html`、`/assets/*` | `GET`  | 只读 Web 预览器静态资源（笔记导航 `/?note=<path>`，全局图谱 `/?view=graph`）                                        |
-| `/api/notes`                    | `GET`  | 列出 Vault 笔记元数据（默认排除归档，支持 `includeArchived=1`，附 `archivedCount`、`archiveDir` 与 `shareEnabled`） |
-| `/api/share-link?path=...`      | `GET`  | 生成单篇访客分享链接（仅启用 `SHARE_SECRET` 时可用；请勿在网关对该路径免鉴权）                                      |
-| `/share/<token>`                | `GET`  | 访客单篇只读页（独立 `/share/assets/*` 资源，无侧栏/搜索/双链跳转，附 `noindex` 与 `no-referrer`）                  |
-| `/share/<token>/note`           | `GET`  | 访客单篇脱敏正文（仅返 `title`、`content`、`etag`，剥离 frontmatter 与路径，支持 `If-None-Match` 304）              |
-| `/share/<token>/asset?...`      | `GET`  | 访客图片只读入口（仅放行该篇正文实际引用的图片，其余返 404）                                                        |
-| `/api/note?path=...`            | `GET`  | 读取单篇笔记内容、Frontmatter、ETag 与 `archived` 标记（直链可读归档，支持 `If-None-Match` 304）                    |
-| `/api/search?q=...`             | `GET`  | 字面量全文或路径搜索（支持 `mode=content\|path`、`ignoreCase=0`、`includeArchived=1`）                              |
-| `/api/tags`                     | `GET`  | 全库标签倒排索引（支持 `includeArchived=1`），带盘上签名缓存                                                        |
-| `/api/tags?tag=...`             | `GET`  | 按标签展开笔记路径，父标签命中自身与所有 `parent/child` 子标签（支持 `includeArchived=1`）                          |
-| `/api/asset?path=...`           | `GET`  | 只读读取 vault 内附件（图片扩展名白名单 + 32MB 上限 + etag 协商缓存）                                               |
-| `/api/asset?name=...`           | `GET`  | 按文件名全库搜索附件（服务 `![[a.png]]` 嵌入；跳过保留目录与符号链接）                                              |
-| `/api/backlinks?path=...`       | `GET`  | 列出指向该笔记的反向链接（双链、嵌入与站内 markdown 相对链接，支持 `includeArchived=1`）                            |
-| `/api/graph`                    | `GET`  | 全库关系图谱（支持 `includeArchived=1` 双视图独立 `If-None-Match` 304）                                             |
-| `/api/events`                   | `GET`  | SSE 实时变更事件流（`ready` / `change` / `ping`）                                                                   |
-| `/mcp`、`/mcp/`                 | `POST` | 无状态 Streamable HTTP MCP 端点（配置 `AUTH_TOKEN` 时强制 Bearer 鉴权）                                             |
-| `/healthz`                      | `GET`  | 免鉴权健康检查（返回状态、版本号、工具数与运行时长）                                                                |
+| 路径                            | 方法   | 说明                                                                                                                                                     |
+| ------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/`、`/index.html`、`/assets/*` | `GET`  | 只读 Web 预览器静态资源（笔记导航 `/?note=<path>`，全局图谱 `/?view=graph`）                                                                             |
+| `/api/notes`                    | `GET`  | 列出 Vault 笔记元数据（默认排除归档，支持 `includeArchived=1`，附 `archivedCount`、`archiveDir` 与 `shareEnabled`）                                      |
+| `/api/share-link?path=...`      | `GET`  | 生成单篇访客分享链接（仅启用 `SHARE_SECRET` 时可用；请勿在网关对该路径免鉴权）                                                                           |
+| `/share/<token>`                | `GET`  | 访客单篇只读页（独立 `/share/assets/*` 资源，无侧栏/搜索/双链跳转，附 `noindex` 与 `no-referrer`）                                                       |
+| `/share/<token>/note`           | `GET`  | 访客单篇脱敏正文（仅返 `title`、`content`、`etag`，剥离 frontmatter 与路径，支持 `If-None-Match` 304）                                                   |
+| `/share/<token>/asset?...`      | `GET`  | 访客图片只读入口（仅放行该篇正文实际引用的图片，其余返 404）                                                                                             |
+| `/api/note?path=...`            | `GET`  | 读取单篇笔记内容、Frontmatter、ETag 与 `archived` 标记（直链可读归档，支持 `If-None-Match` 304）                                                         |
+| `/api/search?q=...`             | `GET`  | 字面量全文或路径搜索（支持 `mode=content\|path`、`ignoreCase=0`、`includeArchived=1`）                                                                   |
+| `/api/tags`                     | `GET`  | 全库标签倒排索引（支持 `includeArchived=1`），带盘上签名缓存                                                                                             |
+| `/api/tags?tag=...`             | `GET`  | 按标签展开笔记路径，父标签命中自身与所有 `parent/child` 子标签（支持 `includeArchived=1`）                                                               |
+| `/api/asset?path=...`           | `GET`  | 只读读取 vault 内附件（图片扩展名白名单 + 32MB 上限 + etag 协商缓存）                                                                                    |
+| `/api/asset?name=...`           | `GET`  | 按文件名全库搜索附件（服务 `![[a.png]]` 嵌入；跳过保留目录与符号链接）                                                                                   |
+| `/api/backlinks?path=...`       | `GET`  | 列出指向该笔记的反向链接（双链、嵌入与站内 markdown 相对链接，支持 `includeArchived=1`）                                                                 |
+| `/api/graph`                    | `GET`  | 全库关系图谱（支持 `includeArchived=1` 双视图独立 `If-None-Match` 304）                                                                                  |
+| `/api/events`                   | `GET`  | SSE 实时变更事件流（`ready` / `change` / `ping`）                                                                                                        |
+| `/mcp`、`/mcp/`                 | `POST` | 无状态 Streamable HTTP MCP 端点（配置 `AUTH_TOKEN` 时强制 Bearer 鉴权）                                                                                  |
+| `/mcp/upload/<ticket>`          | `PUT`  | 一次性短时图片附件直传端点（由 `assets_upload_url` 签发，路径锁定、写入成功后消费；无需 `Authorization`，但网关未放行时需透传 MCP 配置里的自定义反代头） |
+| `/healthz`                      | `GET`  | 免鉴权健康检查（返回状态、版本号、工具数与运行时长）                                                                                                     |
 
 </details>
 
